@@ -160,6 +160,7 @@ class ScanConfig:
     side: str = "any"               # "any", "above", "below"
     min_price: float = 5.0
     min_avg_volume: float = 300_000
+    min_bars_away: int = 5          # bars clear of the MA before a touch counts as a new touch
 
     def enabled_mas(self) -> list[MASpec]:
         return [m for m in self.mas if m.enabled]
@@ -183,10 +184,19 @@ class Hit:
     change_pct: float      # last close vs previous close
     distance_pct: float    # (last close - MA) / MA, signed
     closest_pct: float     # smallest gap between price and MA inside the lookback window
-    side: str              # "Above" or "Below"
+    side: str              # "Above" or "Below" (where the last close is now)
     hits_in_window: int    # how many bars in the window qualified
     avg_volume: float      # average shares per trading day
     timeframe: str = "1d"
+    # --- first-touch analysis ---
+    event: str = ""        # e.g. "1st touch", "Approaching 1st touch", "Crossed above"
+    touch_number: int = 0  # 1 = first touch since price crossed to this side; 0 = none yet
+    first: bool = False    # first touch, or approaching the first touch
+    approach: str = ""     # "From above" or "From below"
+    bars_on_side: int = 0  # bars since price crossed to the side it came from
+    heading: str = ""      # "Toward MA" or "Away from MA" (last few bars)
+    run_start: pd.Timestamp | None = None   # bar where the current side began (cross)
+    history_limited: bool = False           # side began before the downloaded history
     name: str = ""
     sector: str = ""
     indexes: str = ""
@@ -195,9 +205,25 @@ class Hit:
     def key(self) -> tuple[str, str]:
         return (self.ticker, self.ma_label)
 
+    @property
+    def is_first_touch(self) -> bool:
+        return self.first and self.touch_number == 1 and self.status == "Touched"
+
+    @property
+    def is_approaching_first(self) -> bool:
+        return self.first and self.status == "Near"
+
 
 def clamp_lookback(days: int) -> int:
     return int(min(10, max(1, days)))
+
+
+def ordinal(n: int) -> str:
+    if 10 <= n % 100 <= 20:
+        suffix = "th"
+    else:
+        suffix = {1: "st", 2: "nd", 3: "rd"}.get(n % 10, "th")
+    return f"{n}{suffix}"
 
 
 def clean_frame(df: pd.DataFrame) -> pd.DataFrame:
@@ -223,6 +249,125 @@ def _bar_gap(lo: float, hi: float, m: float) -> tuple[bool, float]:
     return False, (m - hi) / m * 100.0
 
 
+# ---------------------------------------------------------------------------
+# Touch history: which touch number is this since price crossed the MA?
+# ---------------------------------------------------------------------------
+
+@dataclass
+class TouchHistory:
+    """Per-bar arrays describing the price's relationship with one moving average.
+
+    A *run* starts when the close crosses to the other side of the MA. Inside a run,
+    a bar "touches" when it reaches the MA. A touch only counts as a new, numbered
+    touch once price has spent at least `min_bars_away` bars clear of the MA, so a
+    stock that sits on the MA for several bars is one touch, and bars still hugging
+    the MA right after a cross are not counted.
+    """
+    gap: np.ndarray          # % distance between the bar and the MA (0 if touching)
+    touch: np.ndarray        # bar reached the MA
+    cross: np.ndarray        # close crossed to the other side on this bar
+    new_touch: np.ndarray    # bar started a new numbered touch
+    count: np.ndarray        # numbered touches in the current run, after this bar
+    side: np.ndarray         # +1 close above MA, -1 below, 0 unknown
+    run_start: np.ndarray    # index of the bar where the current run started
+    away: np.ndarray         # consecutive bars clear of the MA, after this bar
+    first_valid: int         # first bar with an MA value
+
+
+def touch_history(lows, highs, closes, ma, basis: str, tol: float, min_away: int) -> TouchHistory:
+    n = len(ma)
+    gap = np.full(n, np.nan)
+    touch = np.zeros(n, bool)
+    cross = np.zeros(n, bool)
+    new_touch = np.zeros(n, bool)
+    count = np.zeros(n, int)
+    side_arr = np.zeros(n, int)
+    run_start = np.full(n, -1)
+    away = np.zeros(n, int)
+    min_away = max(1, int(min_away))
+
+    side = 0
+    cnt = 0
+    streak = 0
+    start = -1
+    first_valid = -1
+    for i in range(n):
+        m = ma[i]
+        if not np.isfinite(m) or m <= 0:
+            continue
+        if first_valid < 0:
+            first_valid = i
+        c = closes[i]
+        if basis == "close":
+            g = abs(c - m) / m * 100.0
+            t = g <= tol
+        else:
+            t, g = _bar_gap(lows[i], highs[i], m)
+        gap[i] = g
+        touch[i] = t
+        s = 1 if c > m else (-1 if c < m else (side or 1))
+
+        if side == 0:                      # first bar with an MA value
+            side, start, cnt = s, i, 0
+            streak = 0 if t else 1
+        elif s != side:                    # close crossed the MA: a new run begins
+            cross[i] = True
+            side, start, cnt, streak = s, i, 0, 0
+        elif t:                            # back at the MA
+            if streak >= min_away:
+                cnt += 1
+                new_touch[i] = True
+            streak = 0
+        else:                              # clear of the MA
+            streak += 1
+        side_arr[i] = side
+        run_start[i] = start
+        count[i] = cnt
+        away[i] = streak
+    return TouchHistory(gap, touch, cross, new_touch, count, side_arr, run_start, away, first_valid)
+
+
+def describe_bar(h: TouchHistory, i: int, status: str, min_away: int) -> dict:
+    """Label a qualifying bar: which touch it is, and which side price came from."""
+    side = int(h.side[i])
+    start = int(h.run_start[i])
+    out = {
+        "touch_number": 0, "first": False,
+        "approach": "From above" if side > 0 else "From below",
+        "bars_on_side": max(0, i - start),
+        "run_start": start,
+        "history_limited": start == h.first_valid,
+    }
+    if status == "Crossed":
+        out["event"] = "Crossed above" if side > 0 else "Crossed below"
+        out["approach"] = "From below" if side > 0 else "From above"
+        prev_start = int(h.run_start[i - 1]) if i > 0 and h.run_start[i - 1] >= 0 else start
+        out["bars_on_side"] = max(0, i - prev_start)
+        out["history_limited"] = prev_start == h.first_valid
+        return out
+    n = int(h.count[i])
+    if status == "Touched":
+        if n == 0:
+            out["event"] = "Retest after cross"
+        else:
+            out["event"] = f"{ordinal(n)} touch"
+            out["touch_number"] = n
+            out["first"] = n == 1
+        return out
+    # Near: price is close to the MA but has not reached it.
+    if int(h.away[i]) >= min_away:
+        nxt = n + 1
+        out["event"] = f"Approaching {ordinal(nxt)} touch"
+        out["touch_number"] = 0
+        out["first"] = nxt == 1
+        out["next_touch"] = nxt
+    elif n == 0:
+        out["event"] = "Near, just crossed"
+    else:
+        out["event"] = f"Near, after {ordinal(n)} touch"
+    return out
+
+
 def scan_symbol(ticker: str, df: pd.DataFrame, cfg: ScanConfig) -> list[Hit]:
     """Return one Hit per enabled MA the stock touched or came close to."""
     df = clean_frame(df)
@@ -246,6 +391,10 @@ def scan_symbol(ticker: str, df: pd.DataFrame, cfg: ScanConfig) -> list[Hit]:
 
     n = clamp_lookback(cfg.lookback_days)
     tol = max(0.0, float(cfg.tolerance_pct))
+    # With closes only, a close within the tolerance is the touch, and within twice
+    # the tolerance counts as near.
+    near_tol = tol * 2 if cfg.price_basis == "close" else tol
+    min_away = max(1, int(cfg.min_bars_away))
     highs = df["High"].to_numpy(dtype=float)
     lows = df["Low"].to_numpy(dtype=float)
     dates = df.index
@@ -265,6 +414,8 @@ def scan_symbol(ticker: str, df: pd.DataFrame, cfg: ScanConfig) -> list[Hit]:
         if cfg.side == "below" and side != "Below":
             continue
 
+        hist = touch_history(lows, highs, closes, ma, cfg.price_basis, tol, min_away)
+
         best_gap = float("inf")
         # Newest bar that actually touched/crossed, and newest bar that was only near.
         recent_touch: tuple[int, str] | None = None
@@ -272,38 +423,40 @@ def scan_symbol(ticker: str, df: pd.DataFrame, cfg: ScanConfig) -> list[Hit]:
         count = 0
         for days_ago in range(min(n, len(df))):
             i = len(df) - 1 - days_ago
-            m = ma[i]
-            if not np.isfinite(m) or m <= 0:
+            if not np.isfinite(hist.gap[i]):
                 continue
-            if cfg.price_basis == "close":
-                c = closes[i]
-                gap = abs(c - m) / m * 100.0
-                crossed = False
-                if i > 0 and np.isfinite(ma[i - 1]):
-                    prev_diff, cur_diff = closes[i - 1] - ma[i - 1], c - m
-                    crossed = (prev_diff <= 0 < cur_diff) or (prev_diff >= 0 > cur_diff)
-                touched = crossed or gap == 0.0
-                if crossed:
-                    gap = 0.0
-                status = "Crossed" if crossed else ("Touched" if touched else "Near")
+            gap = float(hist.gap[i])
+            if hist.cross[i]:
+                status, gap = "Crossed", 0.0
+            elif hist.touch[i]:
+                status = "Touched"
+            elif gap <= near_tol:
+                status = "Near"
             else:
-                touched, gap = _bar_gap(lows[i], highs[i], m)
-                status = "Touched" if touched else "Near"
+                best_gap = min(best_gap, gap)
+                continue
             best_gap = min(best_gap, gap)
-            if touched:
-                count += 1
-                if recent_touch is None:
-                    recent_touch = (days_ago, status)
-            elif gap <= tol:
-                count += 1
+            count += 1
+            if status == "Near":
                 if recent_near is None:
                     recent_near = (days_ago, status)
+            elif recent_touch is None:
+                recent_touch = (days_ago, status)
 
         # A real touch inside the window outranks a later near-miss.
         recent = recent_touch or recent_near
         if recent is None:
             continue
         days_ago, status = recent
+        i = len(df) - 1 - days_ago
+        info = describe_bar(hist, i, status, min_away)
+
+        # Is price heading toward the MA or away from it over the last few bars?
+        dist = np.abs(closes - ma) / ma
+        k = min(3, len(df) - 1)
+        heading = "Toward MA" if np.isfinite(dist[-1 - k]) and dist[-1] < dist[-1 - k] else "Away from MA"
+
+        rs = info["run_start"]
         hits.append(Hit(
             ticker=ticker,
             ma_label=spec.label,
@@ -311,7 +464,7 @@ def scan_symbol(ticker: str, df: pd.DataFrame, cfg: ScanConfig) -> list[Hit]:
             period=spec.period,
             status=status,
             days_ago=days_ago,
-            bar_date=pd.Timestamp(dates[len(df) - 1 - days_ago]),
+            bar_date=pd.Timestamp(dates[i]),
             ma_value=float(ma_last),
             last_close=last_close,
             change_pct=change_pct,
@@ -321,6 +474,14 @@ def scan_symbol(ticker: str, df: pd.DataFrame, cfg: ScanConfig) -> list[Hit]:
             hits_in_window=count,
             avg_volume=avg_volume,
             timeframe=cfg.timeframe,
+            event=info["event"],
+            touch_number=info["touch_number"],
+            first=info["first"],
+            approach=info["approach"],
+            bars_on_side=info["bars_on_side"],
+            heading=heading,
+            run_start=pd.Timestamp(dates[rs]) if rs >= 0 else None,
+            history_limited=info["history_limited"],
         ))
     return hits
 
@@ -342,7 +503,8 @@ def scan_universe(
             pass
         if progress and (k % 25 == 0 or k == len(items)):
             progress(k, len(items))
-    results.sort(key=lambda h: (h.days_ago, h.closest_pct, h.ticker))
+    # First touches and approaches first, then most recent, then closest.
+    results.sort(key=lambda h: (not h.first, h.days_ago, h.closest_pct, h.ticker))
     return results
 
 

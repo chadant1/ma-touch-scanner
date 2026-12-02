@@ -11,16 +11,23 @@ FIELDS = ["Open", "High", "Low", "Close", "Volume"]
 
 
 BARS_PER_YEAR = {"1d": 252, "1wk": 52, "1mo": 12}
+CALENDAR_DAYS_PER_BAR = {"1d": 365 / 252, "1wk": 7, "1mo": 30.44}
+EXTRA_CONTEXT_YEARS = 1   # extra history so touches since the last cross can be counted
 
 
-def history_period(max_ma_period: int, timeframe: str = "1d") -> str:
-    """How much history to request so the longest MA is well warmed up."""
-    bars_needed = int(max_ma_period * 1.5) + 15
-    years = bars_needed / BARS_PER_YEAR.get(timeframe, 252)
-    for y in (1, 2, 5, 10):
-        if years <= y:
-            return f"{y}y"
-    return "max"
+def history_bars(max_ma_period: int, timeframe: str = "1d") -> int:
+    """Bars to download: MA warm-up plus about a year of context for touch counting."""
+    return int(max_ma_period * 1.5) + 15 + BARS_PER_YEAR.get(timeframe, 252) * EXTRA_CONTEXT_YEARS
+
+
+def history_start(max_ma_period: int, timeframe: str = "1d", today: pd.Timestamp | None = None) -> str:
+    """Start date (YYYY-MM-DD) for the download."""
+    today = today or pd.Timestamp.today().normalize()
+    days = history_bars(max_ma_period, timeframe) * CALENDAR_DAYS_PER_BAR.get(timeframe, 1.45) + 10
+    floor = pd.Timestamp("1970-01-02")
+    days = min(int(days), (today - floor).days)
+    start = max(today - pd.Timedelta(days=days), floor)
+    return start.strftime("%Y-%m-%d")
 
 
 def split_download(raw: pd.DataFrame, tickers: list[str]) -> dict[str, pd.DataFrame]:
@@ -76,7 +83,7 @@ def merge_split_last_bar(df: pd.DataFrame, interval: str) -> pd.DataFrame:
 
 def download_history(
     tickers: list[str],
-    period: str,
+    start: str,
     interval: str = "1d",
     chunk_size: int = 100,
     progress: Callable[[int, int], None] | None = None,
@@ -94,7 +101,7 @@ def download_history(
         for attempt in range(3):
             try:
                 raw = yf.download(
-                    chunk, period=period, interval=interval, group_by="ticker",
+                    chunk, start=start, interval=interval, group_by="ticker",
                     auto_adjust=True, threads=True, progress=False,
                 )
                 for t, f in split_download(raw, chunk).items():
@@ -123,7 +130,7 @@ DEMO_FREQ = {"1d": "B", "1wk": "W-FRI", "1mo": "MS"}
 DEMO_SCALE = {"1d": 1.0, "1wk": 2.2, "1mo": 4.5}   # bigger moves on bigger bars
 
 
-def demo_history(tickers: list[str], bars: int = 400, seed: int = 7,
+def demo_history(tickers: list[str], bars: int = 600, seed: int = 7,
                  timeframe: str = "1d") -> dict[str, pd.DataFrame]:
     rng = np.random.default_rng(seed)
     end = pd.Timestamp.today().normalize()

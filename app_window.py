@@ -17,15 +17,18 @@ from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComb
                                QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMainWindow, QMenu,
                                QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QScrollArea,
                                QSizePolicy, QSpinBox, QSplitter, QStyleFactory, QSystemTrayIcon,
-                               QTableView, QToolBar, QVBoxLayout, QWidget)
+                               QTableView, QTableWidget, QTableWidgetItem, QTabWidget,
+                               QToolBar, QVBoxLayout, QWidget)
 
 import market_data
 import universe
+from alerts import Alert, AlertLog
 from chart_widget import ChartWidget
 from scanner import (BAR_UNITS, MA_DESCRIPTIONS, MA_TYPES, PRICE_BASIS, SIDES, TIMEFRAMES, Hit, MASpec,
                      bars_ago_text, scan_universe)
 from settings_store import AppSettings, load_settings, save_settings
 from themes import THEMES, Theme, build_palette, build_stylesheet, get_theme
+from version import __version__
 
 APP_NAME = "MA Touch Scanner"
 
@@ -50,11 +53,12 @@ def us_market_open(now: datetime | None = None) -> bool:
     return 9 * 60 + 30 <= minutes <= 16 * 60 + 15
 
 
-def make_app_icon(accent: str = "#4f8cff") -> QIcon:
-    pm = QPixmap(64, 64)
+def render_icon_pixmap(size: int = 64, accent: str = "#4f8cff") -> QPixmap:
+    pm = QPixmap(size, size)
     pm.fill(Qt.transparent)
     p = QPainter(pm)
     p.setRenderHint(QPainter.Antialiasing)
+    p.scale(size / 64, size / 64)
     p.setBrush(QColor("#151820"))
     p.setPen(Qt.NoPen)
     p.drawRoundedRect(2, 2, 60, 60, 14, 14)
@@ -67,7 +71,14 @@ def make_app_icon(accent: str = "#4f8cff") -> QIcon:
     p.setBrush(Qt.NoBrush)
     p.drawPath(path)
     p.end()
-    return QIcon(pm)
+    return pm
+
+
+def make_app_icon(accent: str = "#4f8cff") -> QIcon:
+    icon = QIcon()
+    for size in (16, 24, 32, 48, 64, 128, 256):
+        icon.addPixmap(render_icon_pixmap(size, accent))
+    return icon
 
 
 # ---------------------------------------------------------------------------
@@ -146,10 +157,10 @@ class ScanWorker(QObject):
         if self.demo:
             data, failed = market_data.demo_history(tickers, timeframe=cfg.timeframe), []
         else:
-            period = market_data.history_period(cfg.max_period(), cfg.timeframe)
+            start = market_data.history_start(cfg.max_period(), cfg.timeframe)
             self.progress.emit(10, f"Downloading {tf_name} prices for {len(tickers)} stocks…")
             data, failed = market_data.download_history(
-                tickers, period, interval=cfg.timeframe,
+                tickers, start, interval=cfg.timeframe,
                 progress=lambda d, n: self.progress.emit(10 + int(80 * d / max(n, 1)),
                                                          f"Downloading prices {d}/{n}…"),
                 cancelled=self.cancelled,
@@ -177,21 +188,41 @@ class ScanWorker(QObject):
 # ---------------------------------------------------------------------------
 
 COLUMNS = [
-    ("Ticker", "ticker"), ("Company", "name"), ("MA", "ma_label"), ("Status", "status"),
-    ("When", "days_ago"), ("Last", "last_close"), ("Chg %", "change_pct"),
+    ("Ticker", "ticker"), ("Company", "name"), ("MA", "ma_label"), ("Event", "event"),
+    ("From", "approach"), ("When", "days_ago"), ("Last", "last_close"), ("Chg %", "change_pct"),
     ("MA value", "ma_value"), ("vs MA %", "distance_pct"), ("Closest %", "closest_pct"),
-    ("Side", "side"), ("Bars hit", "hits_in_window"), ("Avg daily vol", "avg_volume"),
+    ("Heading", "heading"), ("Bars on side", "bars_on_side"), ("Status", "status"),
+    ("Side now", "side"), ("Bars hit", "hits_in_window"), ("Avg daily vol", "avg_volume"),
     ("Sector", "sector"), ("Index", "indexes"),
 ]
+COL = {attr: i for i, (_, attr) in enumerate(COLUMNS)}
 TOOLTIPS = {
+    "Event": ("Which touch this is since price last crossed the MA.\n"
+              "1st touch = first time back at the MA after crossing and moving away.\n"
+              "Approaching 1st touch = within your 'close within' % and the next touch would be the first.\n"
+              "* = price has been on this side for the whole downloaded history, so the count may be low."),
+    "From": "Which side price came from: from above = pulling back down to the MA (support test); "
+            "from below = rallying up to the MA (resistance test)",
     "When": "Most recent bar in the look-back window that touched or came close (Today / This week / This month = latest bar)",
     "vs MA %": "Where the last price sits relative to the MA right now",
     "Chg %": "Change since the previous bar's close (previous day, week or month)",
     "Avg daily vol": "Average shares traded per day over roughly the last 50 trading days",
     "Closest %": "Smallest gap between the price bar and the MA during the look-back window (0 = touched)",
+    "Heading": "Is the close moving toward the MA or away from it over the last 3 bars?",
+    "Bars on side": "How many bars price had been on that side of the MA (since it last crossed)",
     "Bars hit": "How many bars in the look-back window touched or came close",
-    "Side": "Price above the MA (testing support) or below it (testing resistance)",
+    "Side now": "Where the last close is now: above the MA or below it",
 }
+
+STATUS_FILTERS = [
+    "All",
+    "1st touch + approaching",
+    "1st touch only",
+    "Approaching 1st touch",
+    "Touched / crossed",
+    "Near only",
+]
+FROM_FILTERS = ["Any", "From above", "From below"]
 
 
 def _fmt_volume(v: float) -> str:
@@ -201,6 +232,27 @@ def _fmt_volume(v: float) -> str:
         if v >= div:
             return f"{v / div:.1f}{unit}"
     return f"{v:.0f}"
+
+
+def event_rank(h: Hit) -> float:
+    """Sort order for the Event column: first touches, then approaches, then the rest."""
+    if h.is_first_touch:
+        base = 0
+    elif h.is_approaching_first:
+        base = 1
+    elif h.status == "Crossed":
+        base = 2
+    elif h.touch_number:
+        base = 2 + h.touch_number
+    else:
+        base = 50
+    return base * 100 + h.days_ago
+
+
+def tint(color: str, alpha: int) -> QColor:
+    c = QColor(color)
+    c.setAlpha(alpha)
+    return c
 
 
 class ResultsModel(QAbstractTableModel):
@@ -245,6 +297,11 @@ class ResultsModel(QAbstractTableModel):
         if role == Qt.DisplayRole:
             if attr == "ticker":
                 return f"★ {v}" if h.key in self.new_keys else v
+            if attr == "event":
+                star = "*" if h.history_limited and (h.touch_number or h.first) else ""
+                return v + star
+            if attr == "approach":
+                return ("↓ " if v == "From above" else "↑ ") + v if v else ""
             if attr == "days_ago":
                 return bars_ago_text(v, h.timeframe)
             if attr in ("last_close", "ma_value"):
@@ -257,19 +314,35 @@ class ResultsModel(QAbstractTableModel):
                 return _fmt_volume(v)
             return str(v)
         if role == Qt.UserRole:  # sort key
+            if attr == "event":
+                return event_rank(h)
             return v if isinstance(v, (int, float)) else str(v).lower()
+        if role == Qt.BackgroundRole:
+            if h.is_first_touch:
+                return QBrush(tint(t.touched, 46))
+            if h.is_approaching_first:
+                return QBrush(tint(t.near, 34))
         if role == Qt.ForegroundRole:
+            if attr == "event":
+                if h.is_first_touch:
+                    return QBrush(QColor(t.touched))
+                if h.is_approaching_first:
+                    return QBrush(QColor(t.near))
+                return QBrush(QColor(t.muted))
             if attr == "status":
                 return QBrush(QColor(t.touched if v in ("Touched", "Crossed") else t.near))
             if attr in ("change_pct", "distance_pct"):
                 return QBrush(QColor(t.up if v >= 0 else t.down))
-            if attr == "side":
-                return QBrush(QColor(t.up if v == "Above" else t.down))
-        if role == Qt.FontRole and attr in ("ticker", "status"):
+            if attr in ("side", "approach"):
+                good = v in ("Above", "From above")
+                return QBrush(QColor(t.up if good else t.down))
+            if attr == "heading":
+                return QBrush(QColor(t.text if v == "Toward MA" else t.muted))
+        if role == Qt.FontRole and (attr in ("ticker",) or (attr == "event" and h.first)):
             f = QFont()
             f.setBold(True)
             return f
-        if role == Qt.TextAlignmentRole and isinstance(v, (int, float)):
+        if role == Qt.TextAlignmentRole and isinstance(v, (int, float)) and not isinstance(v, bool):
             return int(Qt.AlignRight | Qt.AlignVCenter)
         if role == Qt.ToolTipRole:
             if attr == "days_ago":
@@ -277,6 +350,12 @@ class ResultsModel(QAbstractTableModel):
                     return f"{h.status} on {h.bar_date:%a %b %d, %Y}"
                 unit = BAR_UNITS[h.timeframe][0]
                 return f"{h.status} on the {unit} bar dated {h.bar_date:%b %d, %Y}"
+            if attr in ("event", "approach", "bars_on_side"):
+                since = f" since {h.run_start:%b %d, %Y}" if h.run_start is not None else ""
+                tip = f"{h.event} of the {h.ma_label}, {h.approach.lower()}. Price has been on that side{since}."
+                if h.history_limited:
+                    tip += "\n* Price was already on this side when the downloaded history begins, so earlier touches may not be counted."
+                return tip
             if attr == "ticker" and h.key in self.new_keys:
                 return "New since the previous scan"
         return None
@@ -288,19 +367,29 @@ class ResultsFilter(QSortFilterProxyModel):
         self.text = ""
         self.ma = ""
         self.status = ""
+        self.frm = ""
         self.setSortRole(Qt.UserRole)
 
-    def set_filters(self, text: str, ma: str, status: str):
-        self.text, self.ma, self.status = text.strip().lower(), ma, status
+    def set_filters(self, text: str, ma: str, status: str, frm: str = ""):
+        self.text, self.ma, self.status, self.frm = text.strip().lower(), ma, status, frm
         self.invalidateFilter()
 
     def filterAcceptsRow(self, row, parent):
         h = self.sourceModel().hits[row]
         if self.ma and h.ma_label != self.ma:
             return False
-        if self.status == "Touched / crossed" and h.status not in ("Touched", "Crossed"):
+        st = self.status
+        if st == "1st touch + approaching" and not (h.is_first_touch or h.is_approaching_first):
             return False
-        if self.status == "Near only" and h.status != "Near":
+        if st == "1st touch only" and not h.is_first_touch:
+            return False
+        if st == "Approaching 1st touch" and not h.is_approaching_first:
+            return False
+        if st == "Touched / crossed" and h.status not in ("Touched", "Crossed"):
+            return False
+        if st == "Near only" and h.status != "Near":
+            return False
+        if self.frm in ("From above", "From below") and h.approach != self.frm:
             return False
         if self.text:
             hay = f"{h.ticker} {h.name} {h.sector} {h.indexes}".lower()
@@ -325,8 +414,10 @@ class MainWindow(QMainWindow):
         self.worker: ScanWorker | None = None
         self.last_scan_auto = False
         self._scan_cfg = self.settings.scan
+        self.alert_log = AlertLog(self.data_dir / ("alerts_demo.json" if demo else "alerts.json"))
+        self.unread_alerts = 0
 
-        self.setWindowTitle(APP_NAME + ("  —  DEMO DATA" if demo else ""))
+        self.setWindowTitle(f"{APP_NAME} {__version__}" + ("  —  DEMO DATA" if demo else ""))
         self.setWindowIcon(make_app_icon())
         self.resize(1440, 900)
 
@@ -347,7 +438,7 @@ class MainWindow(QMainWindow):
             self.tray.setContextMenu(menu)
             self.tray.activated.connect(lambda reason: self._bring_to_front()
                                         if reason == QSystemTrayIcon.Trigger else None)
-            self.tray.messageClicked.connect(self._bring_to_front)
+            self.tray.messageClicked.connect(self._show_alerts)
             self.tray.show()
 
         self.auto_timer = QTimer(self)
@@ -488,6 +579,15 @@ class MainWindow(QMainWindow):
         self.min_vol.setGroupSeparatorShown(True)
         self.min_vol.setToolTip("50-day average daily volume")
         fr.addRow("Min avg volume", self.min_vol)
+        self.min_away = QSpinBox()
+        self.min_away.setRange(1, 50)
+        self.min_away.setToolTip(
+            "First-touch rules: price must stay clear of the MA for at least this many bars\n"
+            "before coming back counts as a new touch. The count restarts every time the\n"
+            "close crosses the MA, so the first touch after a cross is the '1st touch'.")
+        self.min_away.valueChanged.connect(lambda _: self.min_away.setSuffix(
+            " bar" if self.min_away.value() == 1 else " bars"))
+        fr.addRow("Clear of MA before touch", self.min_away)
         lv.addWidget(g_rule)
 
         g_alert = QGroupBox("Alerts")
@@ -500,8 +600,15 @@ class MainWindow(QMainWindow):
         fa.addRow("Auto-scan", self.auto_combo)
         self.hours_check = QCheckBox("Only while the US market is open")
         fa.addRow(self.hours_check)
-        self.notify_check = QCheckBox("Desktop notification when stocks are found")
+        self.notify_check = QCheckBox("Desktop notifications")
         fa.addRow(self.notify_check)
+        self.notify_mode = QComboBox()
+        self.notify_mode.addItem("1st touches + approaching 1st", "first")
+        self.notify_mode.addItem("1st touches only", "first_touch")
+        self.notify_mode.addItem("Every new hit", "all")
+        self.notify_mode.setToolTip("Which events pop up a desktop notification. First-touch events are\n"
+                                    "always added to the Alerts tab, once per stock and MA per run.")
+        fa.addRow("Notify me about", self.notify_mode)
         self.next_scan_label = self._muted("")
         fa.addRow(self.next_scan_label)
         lv.addWidget(g_alert)
@@ -527,13 +634,17 @@ class MainWindow(QMainWindow):
         self.search.setClearButtonEnabled(True)
         self.ma_filter = QComboBox()
         self.status_filter = QComboBox()
-        self.status_filter.addItems(["All", "Touched / crossed", "Near only"])
+        self.status_filter.addItems(STATUS_FILTERS)
+        self.from_filter = QComboBox()
+        self.from_filter.addItems(FROM_FILTERS)
         self.summary = self._muted("")
         fbar.addWidget(self.search, 2)
         fbar.addWidget(QLabel("MA"))
         fbar.addWidget(self.ma_filter)
-        fbar.addWidget(QLabel("Status"))
+        fbar.addWidget(QLabel("Show"))
         fbar.addWidget(self.status_filter)
+        fbar.addWidget(QLabel("From"))
+        fbar.addWidget(self.from_filter)
         fbar.addWidget(self.summary, 1, Qt.AlignRight)
         rv.addLayout(fbar)
 
@@ -543,7 +654,7 @@ class MainWindow(QMainWindow):
         self.table = QTableView()
         self.table.setModel(self.proxy)
         self.table.setSortingEnabled(True)
-        self.table.sortByColumn(4, Qt.AscendingOrder)
+        self.table.sortByColumn(COL["event"], Qt.AscendingOrder)
         self.table.setAlternatingRowColors(True)
         self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.SingleSelection)
@@ -562,11 +673,16 @@ class MainWindow(QMainWindow):
             w.textChanged.connect(self._apply_filters)
         self.ma_filter.currentTextChanged.connect(self._apply_filters)
         self.status_filter.currentTextChanged.connect(self._apply_filters)
+        self.from_filter.currentTextChanged.connect(self._apply_filters)
 
         self.chart = ChartWidget()
+        self.bottom_tabs = QTabWidget()
+        self.bottom_tabs.addTab(self.chart, "Chart")
+        self.bottom_tabs.addTab(self._build_alerts_panel(), "Alerts")
+        self.bottom_tabs.currentChanged.connect(self._on_tab_changed)
         self.right_split = QSplitter(Qt.Vertical)
         self.right_split.addWidget(self.table)
-        self.right_split.addWidget(self.chart)
+        self.right_split.addWidget(self.bottom_tabs)
         self.right_split.setSizes([480, 360])
         rv.addWidget(self.right_split, 1)
 
@@ -576,6 +692,99 @@ class MainWindow(QMainWindow):
         self.main_split.setStretchFactor(1, 1)
         self.main_split.setSizes([420, 1020])
         self.setCentralWidget(self.main_split)
+
+    # -- alerts panel -------------------------------------------------------
+    def _build_alerts_panel(self) -> QWidget:
+        w = QWidget()
+        v = QVBoxLayout(w)
+        v.setContentsMargins(0, 6, 0, 0)
+        top = QHBoxLayout()
+        self.alerts_info = self._muted("First-touch alerts appear here. Double-click one to open it.")
+        clear = QPushButton("Clear log")
+        clear.clicked.connect(self._clear_alerts)
+        top.addWidget(self.alerts_info, 1)
+        top.addWidget(clear)
+        v.addLayout(top)
+        self.alerts_table = QTableWidget(0, 6)
+        self.alerts_table.setHorizontalHeaderLabels(["Time", "Alert", "Ticker", "MA", "From", "Details"])
+        self.alerts_table.verticalHeader().setVisible(False)
+        self.alerts_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.alerts_table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.alerts_table.setSelectionMode(QAbstractItemView.SingleSelection)
+        self.alerts_table.setShowGrid(False)
+        self.alerts_table.setAlternatingRowColors(True)
+        self.alerts_table.horizontalHeader().setStretchLastSection(True)
+        self.alerts_table.cellDoubleClicked.connect(self._open_alert)
+        v.addWidget(self.alerts_table, 1)
+        return w
+
+    def _refresh_alerts_table(self):
+        t = get_theme(self.theme_combo.currentText()) if hasattr(self, "theme_combo") else get_theme("Dark")
+        # Newest first; within the same scan, first touches above approaches.
+        rows = sorted(self.alert_log.alerts, key=lambda a: (a.time, a.kind == "first_touch"), reverse=True)
+        self.alerts_table.setRowCount(len(rows))
+        for r, a in enumerate(rows):
+            when = datetime.fromisoformat(a.time)
+            first = a.kind == "first_touch"
+            cells = [
+                when.strftime("%b %d  %I:%M %p").replace(" 0", " "),
+                "1st touch" if first else "Approaching 1st touch",
+                a.ticker, a.ma_label,
+                ("↓ " if a.approach == "From above" else "↑ ") + a.approach,
+                (f"{a.closest_pct:.2f}% away · " if not first else "") + a.detail,
+            ]
+            for c, text in enumerate(cells):
+                item = QTableWidgetItem(text)
+                item.setData(Qt.UserRole, a.key)
+                if c == 1:
+                    item.setForeground(QBrush(QColor(t.touched if first else t.near)))
+                    f = item.font()
+                    f.setBold(True)
+                    item.setFont(f)
+                if c == 4:
+                    item.setForeground(QBrush(QColor(t.up if a.approach == "From above" else t.down)))
+                self.alerts_table.setItem(r, c, item)
+        self.alerts_table.resizeColumnsToContents()
+        self._update_alerts_tab_title()
+
+    def _update_alerts_tab_title(self):
+        n = self.unread_alerts
+        self.bottom_tabs.setTabText(1, f"Alerts ({n} new)" if n else "Alerts")
+
+    def _on_tab_changed(self, idx: int):
+        if idx == 1:
+            self.unread_alerts = 0
+            self._update_alerts_tab_title()
+
+    def _clear_alerts(self):
+        self.alert_log.clear()
+        self.unread_alerts = 0
+        self._refresh_alerts_table()
+
+    def _open_alert(self, row: int, _col: int):
+        item = self.alerts_table.item(row, 2)
+        ma = self.alerts_table.item(row, 3)
+        if not item:
+            return
+        ticker, ma_label = item.text(), ma.text()
+        for attempt in range(2):
+            for r in range(self.proxy.rowCount()):
+                h = self.model.hits[self.proxy.mapToSource(self.proxy.index(r, 0)).row()]
+                if h.ticker == ticker and h.ma_label == ma_label:
+                    self.table.selectRow(r)
+                    self.table.scrollTo(self.proxy.index(r, 0))
+                    self.bottom_tabs.setCurrentIndex(0)
+                    return
+            # Not visible: clear the filters and try once more.
+            self.search.clear()
+            self.ma_filter.setCurrentText("All")
+            self.status_filter.setCurrentIndex(0)
+            self.from_filter.setCurrentIndex(0)
+        if ticker in self.data:
+            self.chart.show_symbol(ticker, self.data[ticker], self._scan_cfg, ma_label)
+            self.bottom_tabs.setCurrentIndex(0)
+        else:
+            self.status.showMessage(f"{ticker} is not in the latest scan results. Run a scan to load its chart.")
 
     def _muted(self, text: str) -> QLabel:
         lbl = QLabel(text)
@@ -626,6 +835,8 @@ class MainWindow(QMainWindow):
         self.auto_combo.setCurrentIndex(max(0, self.auto_combo.findData(s.auto_scan_minutes)))
         self.hours_check.setChecked(s.market_hours_only)
         self.notify_check.setChecked(s.notify)
+        self.notify_mode.setCurrentIndex(max(0, self.notify_mode.findData(s.notify_mode)))
+        self.min_away.setValue(s.scan.min_bars_away)
         self.theme_combo.setCurrentText(s.theme if s.theme in THEMES else "Dark")
         self.font_spin.setValue(s.font_pt)
 
@@ -645,6 +856,8 @@ class MainWindow(QMainWindow):
         s.auto_scan_minutes = self.auto_combo.currentData()
         s.market_hours_only = self.hours_check.isChecked()
         s.notify = self.notify_check.isChecked()
+        s.notify_mode = self.notify_mode.currentData()
+        s.scan.min_bars_away = self.min_away.value()
         s.theme = self.theme_combo.currentText()
         s.font_pt = self.font_spin.value()
         return s
@@ -679,6 +892,8 @@ class MainWindow(QMainWindow):
         app.setFont(f)
         self.model.set_theme(theme)
         self.chart.apply_theme(theme)
+        if hasattr(self, "alerts_table"):
+            self._refresh_alerts_table()
         self.table.verticalHeader().setDefaultSectionSize(int(self.font_spin.value() * 2.4))
 
     # -- scanning -----------------------------------------------------------
@@ -781,25 +996,52 @@ class MainWindow(QMainWindow):
             if self._scan_cfg.timeframe != "1d":
                 hint += " On weekly/monthly bars, long MAs (e.g. 200) need years of history, so younger stocks are skipped."
             self.chart.clear(hint)
-        self._notify(hits, new_keys)
+        new_alerts = self.alert_log.process(hits)
+        if new_alerts:
+            self.unread_alerts += len(new_alerts) if self.bottom_tabs.currentIndex() != 1 else 0
+            firsts = sum(a.kind == "first_touch" for a in new_alerts)
+            self.status.showMessage(
+                f"{msg}   ·   New alerts: {firsts} first touches, {len(new_alerts) - firsts} approaching.")
+        self._refresh_alerts_table()
+        self._notify(hits, new_keys, new_alerts)
         self._update_auto_timer()
 
-    def _notify(self, hits: list[Hit], new_keys: set):
-        if not self.notify_check.isChecked() or not hits:
+    def _notify(self, hits: list[Hit], new_keys: set, new_alerts: list[Alert]):
+        """Desktop notification. The Alerts tab is always updated regardless of this."""
+        if not self.notify_check.isChecked():
             return
-        if self.last_scan_auto:
-            if not new_keys:
+        mode = self.notify_mode.currentData()
+        if mode in ("first", "first_touch"):
+            alerts = [a for a in new_alerts if mode == "first" or a.kind == "first_touch"]
+            if not alerts:
                 return
-            fresh = [h for h in hits if h.key in new_keys]
-            title = f"{len({h.ticker for h in fresh})} new stocks near their {self._tf_word()} moving averages"
-            body = ", ".join(f"{h.ticker} ({h.ma_label})" for h in fresh[:8])
+            firsts = [a for a in alerts if a.kind == "first_touch"]
+            near = [a for a in alerts if a.kind != "first_touch"]
+            parts = []
+            if firsts:
+                parts.append(f"{len(firsts)} first touch" + ("es" if len(firsts) != 1 else ""))
+            if near:
+                parts.append(f"{len(near)} approaching first touch")
+            title = f"{APP_NAME}: " + ", ".join(parts)
+            body = "\n".join(a.title for a in alerts[:6])
+            if len(alerts) > 6:
+                body += f"\n…and {len(alerts) - 6} more in the Alerts tab"
         else:
-            if self.isActiveWindow():
+            if not hits:
                 return
-            title = f"Scan finished: {len({h.ticker for h in hits})} stocks near their {self._tf_word()} moving averages"
-            body = ", ".join(f"{h.ticker} ({h.ma_label})" for h in hits[:8])
+            if self.last_scan_auto:
+                if not new_keys:
+                    return
+                fresh = [h for h in hits if h.key in new_keys]
+                title = f"{len({h.ticker for h in fresh})} new stocks near their {self._tf_word()} moving averages"
+                body = ", ".join(f"{h.ticker} {h.event} {h.ma_label}" for h in fresh[:8])
+            else:
+                if self.isActiveWindow():
+                    return
+                title = f"Scan finished: {len({h.ticker for h in hits})} stocks near their {self._tf_word()} moving averages"
+                body = ", ".join(f"{h.ticker} ({h.ma_label})" for h in hits[:8])
         if self.tray:
-            self.tray.showMessage(title, body, make_app_icon(), 10000)
+            self.tray.showMessage(title, body, make_app_icon(), 15000)
         QApplication.alert(self, 0)
 
     def _tf_word(self) -> str:
@@ -826,7 +1068,7 @@ class MainWindow(QMainWindow):
     def _apply_filters(self):
         ma = self.ma_filter.currentText()
         self.proxy.set_filters(self.search.text(), "" if ma in ("", "All") else ma,
-                               self.status_filter.currentText())
+                               self.status_filter.currentText(), self.from_filter.currentText())
         shown = self.proxy.rowCount()
         total = self.model.rowCount()
         self.summary.setText(f"{shown} of {total} rows" if total else "")
@@ -895,6 +1137,10 @@ class MainWindow(QMainWindow):
         self.status.showMessage(f"Saved {self.proxy.rowCount()} rows to {path}")
 
     # -- window -------------------------------------------------------------
+    def _show_alerts(self):
+        self._bring_to_front()
+        self.bottom_tabs.setCurrentIndex(1)
+
     def _bring_to_front(self):
         self.showNormal()
         self.raise_()

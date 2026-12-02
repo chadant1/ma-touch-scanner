@@ -19,6 +19,7 @@ class AppSettings:
     auto_scan_minutes: int = 0          # 0 = off
     market_hours_only: bool = True
     notify: bool = True
+    notify_mode: str = "first"          # "first", "first_touch" or "all"
     geometry: str = ""                  # hex-encoded Qt window geometry
     splitter: str = ""
 
@@ -48,12 +49,16 @@ class AppSettings:
             side=scan.get("side", "any") if scan.get("side") in ("any", "above", "below") else "any",
             min_price=float(scan.get("min_price", 5.0)),
             min_avg_volume=float(scan.get("min_avg_volume", 300_000)),
+            min_bars_away=int(min(50, max(1, int(scan.get("min_bars_away", 5))))),
         )
         for key in ("indexes", "use_custom", "custom_tickers", "theme", "font_pt",
-                    "auto_scan_minutes", "market_hours_only", "notify", "geometry", "splitter"):
+                    "auto_scan_minutes", "market_hours_only", "notify", "notify_mode",
+                    "geometry", "splitter"):
             if key in d:
                 setattr(s, key, d[key])
         s.font_pt = int(min(18, max(8, int(s.font_pt))))
+        if s.notify_mode not in ("first", "first_touch", "all"):
+            s.notify_mode = "first"
         return s
 
 

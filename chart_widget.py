@@ -8,7 +8,7 @@ from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtGui import QColor, QPainter, QPicture
 from PySide6.QtWidgets import QLabel, QVBoxLayout, QWidget
 
-from scanner import TIMEFRAMES, ScanConfig, clamp_lookback, compute_ma
+from scanner import TIMEFRAMES, ScanConfig, clamp_lookback, compute_ma, ordinal, touch_history
 from themes import Theme
 
 BARS_SHOWN = 160
@@ -125,6 +125,34 @@ class ChartWidget(QWidget):
             style = Qt.SolidLine if spec.label == highlight_ma or not highlight_ma else Qt.DashLine
             self.plot.plot(x, ma, pen=pg.mkPen(color, width=width, style=style), name=spec.label,
                            connect="finite")
+
+        # Number each touch of the highlighted MA since price last crossed it.
+        spec = next((m for m in cfg.enabled_mas() if m.label == highlight_ma), None)
+        if spec is not None:
+            full = compute_ma(df, spec.ma_type, spec.period).to_numpy(float)
+            closes = df["Close"].to_numpy(float)
+            hist = touch_history(df["Low"].fillna(df["Close"]).to_numpy(float),
+                                 df["High"].fillna(df["Close"]).to_numpy(float),
+                                 closes, full, cfg.price_basis, cfg.tolerance_pct, cfg.min_bars_away)
+            span = (h.max() - l.min()) or 1.0
+            for j in range(len(view)):
+                i = offset + j
+                if hist.new_touch[i]:
+                    n = int(hist.count[i])
+                    above = hist.side[i] > 0
+                    color = t.touched if n == 1 else t.muted
+                    txt = pg.TextItem(ordinal(n), color=color, anchor=(0.5, 0 if above else 1))
+                    f = txt.textItem.font()
+                    f.setBold(n == 1)
+                    txt.setFont(f)
+                    txt.setPos(j, l[j] - span * 0.01 if above else h[j] + span * 0.01)
+                    self.plot.addItem(txt)
+                elif hist.cross[i]:
+                    up = hist.side[i] > 0
+                    self.plot.addItem(pg.ScatterPlotItem(
+                        [j], [l[j] - span * 0.02 if up else h[j] + span * 0.02],
+                        symbol="t1" if up else "t", size=9,
+                        brush=pg.mkBrush(t.up if up else t.down), pen=pg.mkPen(None)))
 
         self.plot.setXRange(-1, len(view) + 1, padding=0)
         pad = (hi - lo) * 0.06

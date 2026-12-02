@@ -12,13 +12,29 @@ from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import QApplication
 
 from app_window import MainWindow, make_app_icon
+from version import __version__
+
+
+def set_windows_app_id() -> None:
+    """Give the app its own taskbar identity on Windows (icon grouping and notifications)."""
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("MATouchScanner.Desktop")
+        except Exception:
+            pass
 
 
 def main() -> int:
+    if "--version" in sys.argv:
+        print(__version__)
+        return 0
     selftest = "--selftest" in sys.argv
+    set_windows_app_id()
     app = QApplication(sys.argv)
     app.setApplicationName("MATouchScanner" + ("-selftest" if selftest else ""))
     app.setOrganizationName("MATouchScanner")
+    app.setApplicationVersion(__version__)
     app.setWindowIcon(make_app_icon())
     window = MainWindow(demo=selftest or "--demo" in sys.argv)
     window.show()

@@ -170,14 +170,15 @@ def test_split_download_multiindex_field_first():
     assert set(out) == {"AAA", "BBB"}
 
 
-def test_history_period():
-    assert market_data.history_period(50) == "1y"
-    assert market_data.history_period(200) == "2y"
-    assert market_data.history_period(400) == "5y"
-    assert market_data.history_period(50, "1wk") == "2y"
-    assert market_data.history_period(200, "1wk") == "10y"
-    assert market_data.history_period(21, "1mo") == "5y"
-    assert market_data.history_period(200, "1mo") == "max"
+def test_history_start():
+    today = pd.Timestamp("2026-12-01")
+    d = lambda *a: (today - pd.Timestamp(market_data.history_start(*a, today=today))).days
+    # 200-day MA: warm-up (~315 bars) + a year of context -> a bit over 2 years
+    assert 800 < d(200, "1d") < 900
+    assert 365 < d(21, "1d") < 500
+    assert d(200, "1wk") > 300 * 7
+    assert market_data.history_start(200, "1mo", today=today) < "2000-01-01"   # ~27 years
+    assert market_data.history_start(5000, "1mo", today=today) == "1970-01-02"
 
 
 def test_bars_ago_text():
@@ -269,3 +270,140 @@ def test_settings_roundtrip(tmp_path):
     assert t.scan.lookback_days == 7 and t.scan.mas[1].ma_type == "HMA" and not t.scan.mas[1].enabled
     assert t.theme == "Midnight Blue" and t.scan.timeframe == "1wk"
     assert load_settings(tmp_path / "missing.json").scan.lookback_days == 3
+
+
+# --- first touch ------------------------------------------------------------
+
+def touch_frame(path, ma_level=100.0, wick=0.5):
+    """Bars whose close follows `path`; lows/highs are close -/+ wick. MA is flat at ma_level
+    (use a 1-bar SMA of a constant column by passing ma explicitly to touch_history)."""
+    closes = np.asarray(path, float)
+    return closes - wick, closes + wick, closes
+
+
+def hist_for(path, min_away=3, basis="range", tol=1.0, ma_level=100.0, wick=0.5):
+    from scanner import touch_history
+    lo, hi, c = touch_frame(path, ma_level, wick)
+    ma = np.full(len(c), ma_level)
+    return touch_history(lo, hi, c, ma, basis, tol, min_away)
+
+
+def test_touch_numbering_after_cross():
+    # below the MA, cross above, run away 4 bars, touch (1st), away 4, touch (2nd)
+    path = [95, 95, 95, 101, 104, 105, 106, 107, 100.3, 103, 104, 105, 106, 100.2, 104]
+    h = hist_for(path, min_away=3)
+    assert h.cross[3]
+    assert h.new_touch[8] and h.count[8] == 1
+    assert h.new_touch[13] and h.count[13] == 2
+    assert h.side[8] == 1
+
+
+def test_sitting_on_the_ma_is_one_touch():
+    path = [95, 95, 101, 104, 105, 106, 100.2, 100.3, 100.1, 104]
+    h = hist_for(path, min_away=3)
+    assert h.new_touch.sum() == 1 and h.count[-1] == 1
+
+
+def test_touch_right_after_cross_is_not_numbered():
+    path = [95, 95, 101, 100.4, 104, 105]       # hugs the MA one bar after crossing
+    h = hist_for(path, min_away=3)
+    assert h.touch[3] and not h.new_touch[3] and h.count[3] == 0
+
+
+def test_cross_resets_count():
+    path = [95, 101, 104, 105, 106, 100.3, 104, 105, 106, 96, 94, 93, 92, 99.8]
+    h = hist_for(path, min_away=3)
+    assert h.count[5] == 1
+    assert h.cross[9] and h.count[9] == 0 and h.side[9] == -1
+    assert h.new_touch[13] and h.count[13] == 1 and h.side[13] == -1   # 1st touch from below
+
+
+def daily(path, wick=0.5):
+    closes = np.asarray(path, float)
+    return frame(closes, highs=closes + wick, lows=closes - wick)
+
+
+def flat_ma_cfg(**kw):
+    # A 1-bar SMA of a frame whose closes we control would track price; instead use a
+    # long SMA over a long flat base so the MA stays ~100 during the test bars.
+    base = dict(mas=[MASpec(200, "SMA")], lookback_days=1, tolerance_pct=1.0,
+                min_price=0, min_avg_volume=0, min_bars_away=3)
+    base.update(kw)
+    return ScanConfig(**base)
+
+
+BASE = [100.0] * 400   # long flat history keeps the 200 SMA at ~100
+
+
+def test_scan_reports_first_touch_from_above():
+    path = BASE + [95, 95, 95, 103, 105, 106, 107, 100.2]
+    hits = scan_symbol("FT", daily(path), flat_ma_cfg())
+    h = hits[0]
+    assert h.status == "Touched" and h.touch_number == 1 and h.first
+    assert h.event == "1st touch" and h.approach == "From above"
+    assert h.is_first_touch and not h.history_limited
+
+
+def test_scan_reports_approaching_first_touch_from_below():
+    path = BASE + [105, 105, 98, 96, 95, 94, 98.0]     # crossed below, now creeping back up
+    hits = scan_symbol("AP", daily(path, wick=0.3), flat_ma_cfg(tolerance_pct=2.5))
+    h = hits[0]
+    assert h.status == "Near" and h.event == "Approaching 1st touch"
+    assert h.approach == "From below" and h.is_approaching_first
+    assert h.heading == "Toward MA"
+
+
+def test_scan_reports_second_touch():
+    # (the 200 SMA has drifted up to ~100.17 by the end, so the last bar closes just above it)
+    path = BASE + [95, 95, 103, 105, 106, 107, 100.4, 104, 105, 106, 107, 100.4]
+    h = scan_symbol("ST", daily(path), flat_ma_cfg())[0]
+    assert h.event == "2nd touch" and h.touch_number == 2 and not h.first
+
+
+def test_scan_reports_cross_direction():
+    path = BASE + [95, 94, 93, 92, 93, 103]
+    h = scan_symbol("CR", daily(path, wick=0.2), flat_ma_cfg())[0]
+    assert h.status == "Crossed" and h.event == "Crossed above" and h.approach == "From below"
+
+
+def test_ordinal():
+    from scanner import ordinal
+    assert [ordinal(i) for i in (1, 2, 3, 4, 11, 12, 13, 21, 22, 101)] == \
+        ["1st", "2nd", "3rd", "4th", "11th", "12th", "13th", "21st", "22nd", "101st"]
+
+
+# --- alerts -----------------------------------------------------------------
+
+def test_alert_log_raises_each_first_touch_once(tmp_path):
+    from alerts import AlertLog
+    path = BASE + [95, 95, 95, 103, 105, 106, 107, 100.2]
+    hits = scan_symbol("FT", daily(path), flat_ma_cfg())
+    log = AlertLog(tmp_path / "alerts.json")
+    new = log.process(hits)
+    assert len(new) == 1 and new[0].kind == "first_touch" and new[0].approach == "From above"
+    assert "1st touch of SMA 200 from above" in new[0].title
+    assert log.process(hits) == []                      # same event, same run: no repeat
+    assert AlertLog(tmp_path / "alerts.json").process(hits) == []   # survives a restart
+    log.clear()
+    assert log.alerts == [] and log.process(hits) == []  # clearing the view keeps memory
+
+
+def test_approach_then_touch_gives_two_alerts(tmp_path):
+    from alerts import AlertLog
+    log = AlertLog(tmp_path / "a.json")
+    approach = BASE + [95, 95, 95, 103, 105, 106, 107, 101.2]
+    hits = scan_symbol("AT", daily(approach, wick=0.3), flat_ma_cfg(tolerance_pct=1.5))
+    assert [a.kind for a in log.process(hits)] == ["approaching"]
+    touch = approach + [100.2]
+    hits = scan_symbol("AT", daily(touch, wick=0.3), flat_ma_cfg(tolerance_pct=1.5))
+    assert [a.kind for a in log.process(hits)] == ["first_touch"]
+
+
+def test_new_settings_roundtrip(tmp_path):
+    from settings_store import AppSettings, load_settings, save_settings
+    s = AppSettings()
+    s.scan.min_bars_away = 8
+    s.notify_mode = "first_touch"
+    save_settings(tmp_path / "s.json", s)
+    t = load_settings(tmp_path / "s.json")
+    assert t.scan.min_bars_away == 8 and t.notify_mode == "first_touch"
