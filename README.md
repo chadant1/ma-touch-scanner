@@ -25,7 +25,8 @@ A Windows desktop app (also runs on macOS and Linux) that scans the major US sto
 - **Minimum price and minimum average daily volume** filters to skip illiquid names. Volume is converted to shares per day on every timeframe, so one setting works for all three.
 - **First-touch tracking:** each result says which touch it is since price last crossed the MA ("1st touch", "2nd touch", "Approaching 1st touch", "Crossed above"), and whether price is coming **from above** (pulling back to support) or **from below** (rallying into resistance). First touches are highlighted, listed first, and numbered on the chart. See [How first touches are counted](#how-first-touches-are-counted).
 - **Alerts tab and notifications:** an alert is logged (and a desktop notification shown) when a stock is **approaching its first touch** of an MA and again when the **first touch happens**, once per stock and MA each time price crosses. The log is kept between sessions; double-click an alert to open its chart.
-- **Results table:** sort and filter by ticker, company, sector, MA, event (e.g. "1st touch only") or direction (from above / from below). Right-click a row to open it on TradingView, Yahoo Finance or Finviz, or to copy tickers. Double-click opens TradingView. You can export the table to CSV.
+- **Stock filters that apply instantly** (no re-scan), and also decide which stocks can raise alerts. See [Stock filters](#stock-filters).
+- **Results table:** sort and filter by ticker, company, sector, MA, event (e.g. "1st touch only") or direction (from above / from below). Right-click the column headers to show or hide columns. Right-click a row to open it on TradingView, Yahoo Finance or Finviz, or to copy tickers. Double-click opens TradingView. You can export the table to CSV.
 - **Chart panel:** candlesticks with every enabled MA, the matched MA drawn thicker, and the look-back window shaded.
 - **Themes:** Dark, Midnight Blue, Night Shift (warm, low blue light), OLED Black, High Contrast, Light and Solarized Light. Text size is adjustable from 8 to 18 pt.
 - **Auto-scan:** every 15 min – 4 h, optionally only while the US market is open. Choose whether notifications cover first touches + approaches (default), first touches only, or every new hit. Rows that are new since the last scan are starred ★.
@@ -104,6 +105,26 @@ The table columns mean:
 - **Event / From:** which touch this is since the last cross, and which side price is coming from (see below).
 - **Bars on side:** how long price had been on that side of the MA.
 - **Bars hit:** how many bars in the window qualified.
+
+## Stock filters
+
+These live in the **Stock filters** box on the left. They update the results instantly and are saved between sessions. Only stocks that pass them can raise first-touch alerts. Set any of them to **Off** to disable it; the box title shows how many are on.
+
+| Filter | What it does |
+|---|---|
+| **ADR %** (min / max) | Average daily range: the mean of (high ÷ low − 1) over the last 20 trading days. Use a minimum (e.g. 3–5 %) to find stocks that move enough to be worth trading, or a maximum to skip wild ones. On weekly/monthly scans the app also downloads recent daily bars to calculate it. |
+| **Min $ volume** | Average daily dollar volume (price × shares, last 20 days), in millions. A better liquidity test than share volume alone. |
+| **Max price** | Skip stocks above a price. |
+| **Max below 52w high** | Only stocks within X % of their 52-week high, e.g. leaders pulling back to an MA. |
+| **Min RS rank** | Relative strength 1–99 versus every stock in the scan, from the weighted 3/6/9/12-month price change (40/20/20/20). 80+ = top fifth. |
+| **Max recent vol / avg** | Last 5 days' average volume ÷ 50-day average. Below 1.0 means volume is drying up, which is often seen in orderly pullbacks. |
+| **Touched MA slope** | Rising, falling, or **with the trend**: a rising MA for touches from above, a falling MA for touches from below. |
+| **Trend** | Above / below its 200 SMA, or your enabled MAs **stacked up** (shortest above longest) or **stacked down**. |
+| **Sector** | Limit results to one sector (filled in from the scan results). |
+
+Each of these also has a column in the table (ADR %, $ Vol, RS, Off high %, Vol 5d/50d, MA slope %, 200 SMA, MA stack), so you can sort by it.
+
+The **Minimum price**, **Min avg volume** and look-back settings under *Touch rules* are applied during the scan, so changing those needs a new scan.
 
 ## Data sources and limits
 

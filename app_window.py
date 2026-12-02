@@ -4,6 +4,8 @@ from __future__ import annotations
 import csv
 import json
 import time
+
+import pandas as pd
 import webbrowser
 from datetime import datetime
 from pathlib import Path
@@ -23,6 +25,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComb
 import market_data
 import universe
 from alerts import Alert, AlertLog
+from filters import SLOPE_CHOICES, TREND_CHOICES, StockFilters, passes
 from chart_widget import ChartWidget
 from scanner import (BAR_UNITS, MA_DESCRIPTIONS, MA_TYPES, PRICE_BASIS, SIDES, TIMEFRAMES, Hit, MASpec,
                      bars_ago_text, scan_universe)
@@ -158,11 +161,12 @@ class ScanWorker(QObject):
             data, failed = market_data.demo_history(tickers, timeframe=cfg.timeframe), []
         else:
             start = market_data.history_start(cfg.max_period(), cfg.timeframe)
+            span = 80 if cfg.timeframe == "1d" else 60
             self.progress.emit(10, f"Downloading {tf_name} prices for {len(tickers)} stocks…")
             data, failed = market_data.download_history(
                 tickers, start, interval=cfg.timeframe,
-                progress=lambda d, n: self.progress.emit(10 + int(80 * d / max(n, 1)),
-                                                         f"Downloading prices {d}/{n}…"),
+                progress=lambda d, n: self.progress.emit(10 + int(span * d / max(n, 1)),
+                                                         f"Downloading {tf_name} prices {d}/{n}…"),
                 cancelled=self.cancelled,
             )
         if self._stop:
@@ -171,9 +175,26 @@ class ScanWorker(QObject):
             self.failed.emit("No price data came back. Check your internet connection and try again.")
             return
 
+        # ADR % and $ volume are daily measures, so weekly/monthly scans also fetch
+        # a few months of daily bars.
+        daily = None
+        if cfg.timeframe != "1d":
+            if self.demo:
+                daily = market_data.demo_history(list(data), bars=120, timeframe="1d")
+            else:
+                start_d = (pd.Timestamp.today().normalize() - pd.Timedelta(days=130)).strftime("%Y-%m-%d")
+                daily, _ = market_data.download_history(
+                    list(data), start_d, interval="1d",
+                    progress=lambda d, n: self.progress.emit(70 + int(20 * d / max(n, 1)),
+                                                             f"Downloading daily data for ADR {d}/{n}…"),
+                    cancelled=self.cancelled,
+                )
+            if self._stop:
+                return
+
         # 3. Scan.
         self.progress.emit(92, "Scanning…")
-        hits = scan_universe(data, cfg, cancelled=self.cancelled)
+        hits = scan_universe(data, cfg, cancelled=self.cancelled, daily=daily)
         for h in hits:
             m, idx = members.get(h.ticker, (universe.Member(h.ticker), []))
             h.name, h.sector, h.indexes = m.name, m.sector, ", ".join(idx)
@@ -191,10 +212,14 @@ COLUMNS = [
     ("Ticker", "ticker"), ("Company", "name"), ("MA", "ma_label"), ("Event", "event"),
     ("From", "approach"), ("When", "days_ago"), ("Last", "last_close"), ("Chg %", "change_pct"),
     ("MA value", "ma_value"), ("vs MA %", "distance_pct"), ("Closest %", "closest_pct"),
-    ("Heading", "heading"), ("Bars on side", "bars_on_side"), ("Status", "status"),
-    ("Side now", "side"), ("Bars hit", "hits_in_window"), ("Avg daily vol", "avg_volume"),
+    ("Heading", "heading"), ("MA slope %", "ma_slope_pct"), ("ADR %", "adr_pct"),
+    ("$ Vol", "dollar_volume"), ("RS", "rs_rank"), ("Off high %", "off_high_pct"),
+    ("Vol 5d/50d", "vol_ratio"), ("200 SMA", "above_trend_ma"), ("MA stack", "stacked"),
+    ("Bars on side", "bars_on_side"), ("Status", "status"), ("Side now", "side"),
+    ("Bars hit", "hits_in_window"), ("Avg daily vol", "avg_volume"),
     ("Sector", "sector"), ("Index", "indexes"),
 ]
+NAN_SORT = -1e18
 COL = {attr: i for i, (_, attr) in enumerate(COLUMNS)}
 TOOLTIPS = {
     "Event": ("Which touch this is since price last crossed the MA.\n"
@@ -210,6 +235,17 @@ TOOLTIPS = {
     "Closest %": "Smallest gap between the price bar and the MA during the look-back window (0 = touched)",
     "Heading": "Is the close moving toward the MA or away from it over the last 3 bars?",
     "Bars on side": "How many bars price had been on that side of the MA (since it last crossed)",
+    "MA slope %": "How much the touched MA has moved over the last 5 bars (+ = rising, - = falling)",
+    "ADR %": "Average daily range: the mean of (high / low - 1) over the last 20 trading days. "
+             "Higher = a stock that moves more each day.",
+    "$ Vol": "Average daily dollar volume (price x shares) over the last 20 trading days",
+    "RS": "Relative strength rank 1-99 versus every stock in this scan, from the weighted "
+          "3/6/9/12-month price change (40/20/20/20). 99 = strongest.",
+    "Off high %": "How far the last price is below the 52-week high",
+    "Vol 5d/50d": "Average volume of the last 5 days divided by the 50-day average. "
+                  "Below 1.0 = volume drying up (often seen in orderly pullbacks).",
+    "200 SMA": "Is the last price above or below the stock's 200-bar simple moving average?",
+    "MA stack": "Up = your enabled MAs are stacked shortest above longest (uptrend); Down = the reverse",
     "Bars hit": "How many bars in the look-back window touched or came close",
     "Side now": "Where the last close is now: above the MA or below it",
 }
@@ -312,10 +348,30 @@ class ResultsModel(QAbstractTableModel):
                 return f"{v:.2f}%"
             if attr == "avg_volume":
                 return _fmt_volume(v)
+            if attr in ("adr_pct", "off_high_pct", "ma_slope_pct", "vol_ratio", "dollar_volume"):
+                if v != v:
+                    return "–"
+                if attr == "adr_pct":
+                    return f"{v:.2f}%"
+                if attr == "off_high_pct":
+                    return f"{v:.1f}%"
+                if attr == "ma_slope_pct":
+                    return f"{v:+.2f}%"
+                if attr == "vol_ratio":
+                    return f"{v:.2f}×"
+                return "$" + _fmt_volume(v)
+            if attr == "rs_rank":
+                return str(v) if v else "–"
+            if attr == "above_trend_ma":
+                return {1: "Above", -1: "Below"}.get(v, "–")
+            if attr == "stacked":
+                return {"up": "▲ Up", "down": "▼ Down"}.get(v, "Mixed")
             return str(v)
         if role == Qt.UserRole:  # sort key
             if attr == "event":
                 return event_rank(h)
+            if isinstance(v, float) and v != v:
+                return NAN_SORT
             return v if isinstance(v, (int, float)) else str(v).lower()
         if role == Qt.BackgroundRole:
             if h.is_first_touch:
@@ -338,6 +394,16 @@ class ResultsModel(QAbstractTableModel):
                 return QBrush(QColor(t.up if good else t.down))
             if attr == "heading":
                 return QBrush(QColor(t.text if v == "Toward MA" else t.muted))
+            if attr == "ma_slope_pct" and v == v:
+                return QBrush(QColor(t.up if v > 0 else t.down))
+            if attr == "above_trend_ma" and v:
+                return QBrush(QColor(t.up if v > 0 else t.down))
+            if attr == "stacked" and v:
+                return QBrush(QColor(t.up if v == "up" else t.down))
+            if attr == "vol_ratio" and v == v:
+                return QBrush(QColor(t.up if v < 1 else t.text))
+            if attr == "rs_rank" and v:
+                return QBrush(QColor(t.up if v >= 80 else (t.down if v < 30 else t.text)))
         if role == Qt.FontRole and (attr in ("ticker",) or (attr == "event" and h.first)):
             f = QFont()
             f.setBold(True)
@@ -368,7 +434,12 @@ class ResultsFilter(QSortFilterProxyModel):
         self.ma = ""
         self.status = ""
         self.frm = ""
+        self.stock = StockFilters()
         self.setSortRole(Qt.UserRole)
+
+    def set_stock_filters(self, f: StockFilters):
+        self.stock = f
+        self.invalidateFilter()
 
     def set_filters(self, text: str, ma: str, status: str, frm: str = ""):
         self.text, self.ma, self.status, self.frm = text.strip().lower(), ma, status, frm
@@ -376,6 +447,8 @@ class ResultsFilter(QSortFilterProxyModel):
 
     def filterAcceptsRow(self, row, parent):
         h = self.sourceModel().hits[row]
+        if not passes(h, self.stock):
+            return False
         if self.ma and h.ma_label != self.ma:
             return False
         st = self.status
@@ -414,6 +487,7 @@ class MainWindow(QMainWindow):
         self.worker: ScanWorker | None = None
         self.last_scan_auto = False
         self._scan_cfg = self.settings.scan
+        self.stock_filters = StockFilters()
         self.alert_log = AlertLog(self.data_dir / ("alerts_demo.json" if demo else "alerts.json"))
         self.unread_alerts = 0
 
@@ -590,6 +664,8 @@ class MainWindow(QMainWindow):
         fr.addRow("Clear of MA before touch", self.min_away)
         lv.addWidget(g_rule)
 
+        lv.addWidget(self._build_stock_filters())
+
         g_alert = QGroupBox("Alerts")
         fa = QFormLayout(g_alert)
         self.auto_combo = QComboBox()
@@ -665,6 +741,9 @@ class MainWindow(QMainWindow):
         hh = self.table.horizontalHeader()
         hh.setSectionResizeMode(QHeaderView.Interactive)
         hh.setStretchLastSection(True)
+        hh.setContextMenuPolicy(Qt.CustomContextMenu)
+        hh.customContextMenuRequested.connect(self._header_menu)
+        hh.setToolTip("Right-click to show or hide columns")
         self.table.setContextMenuPolicy(Qt.CustomContextMenu)
         self.table.customContextMenuRequested.connect(self._table_menu)
         self.table.doubleClicked.connect(lambda _: self._open_link("tradingview"))
@@ -692,6 +771,163 @@ class MainWindow(QMainWindow):
         self.main_split.setStretchFactor(1, 1)
         self.main_split.setSizes([420, 1020])
         self.setCentralWidget(self.main_split)
+
+    # -- stock filters -----------------------------------------------------
+    def _build_stock_filters(self) -> QGroupBox:
+        g = QGroupBox("Stock filters")
+        self.stock_group = g
+        g.setToolTip("These apply instantly to the results and to alerts - no need to re-scan.\n"
+                     "Set a value to Off (0) to turn that filter off.")
+        f = QFormLayout(g)
+
+        def dspin(lo, hi, step, decimals, suffix="", prefix=""):
+            w = QDoubleSpinBox()
+            w.setRange(lo, hi)
+            w.setSingleStep(step)
+            w.setDecimals(decimals)
+            w.setSuffix(suffix)
+            w.setPrefix(prefix)
+            w.setSpecialValueText("Off")
+            w.valueChanged.connect(self._stock_filters_changed)
+            return w
+
+        adr_row = QHBoxLayout()
+        self.f_min_adr = dspin(0, 50, 0.5, 1, " %")
+        self.f_max_adr = dspin(0, 50, 0.5, 1, " %")
+        self.f_min_adr.setToolTip("Minimum ADR % (average daily range over 20 days). Swing traders often use 3-5%+.")
+        self.f_max_adr.setToolTip("Maximum ADR % - skip stocks that are too volatile")
+        adr_row.addWidget(self.f_min_adr)
+        adr_row.addWidget(QLabel("to"))
+        adr_row.addWidget(self.f_max_adr)
+        f.addRow("ADR %", adr_row)
+
+        self.f_dollar_vol = dspin(0, 10000, 5, 0, " M", "$ ")
+        self.f_dollar_vol.setToolTip("Minimum average daily dollar volume (price x shares), in millions")
+        f.addRow("Min $ volume", self.f_dollar_vol)
+        self.f_max_price = dspin(0, 100000, 10, 0, "", "$ ")
+        f.addRow("Max price", self.f_max_price)
+        self.f_off_high = dspin(0, 100, 5, 0, " %")
+        self.f_off_high.setToolTip("Only stocks within this % of their 52-week high (leaders pulling back)")
+        f.addRow("Max below 52w high", self.f_off_high)
+        self.f_min_rs = QSpinBox()
+        self.f_min_rs.setRange(0, 99)
+        self.f_min_rs.setSingleStep(5)
+        self.f_min_rs.setSpecialValueText("Off")
+        self.f_min_rs.setToolTip("Minimum relative-strength rank (1-99) versus all stocks in the scan")
+        self.f_min_rs.valueChanged.connect(self._stock_filters_changed)
+        f.addRow("Min RS rank", self.f_min_rs)
+        self.f_vol_ratio = dspin(0, 5, 0.1, 2, " ×")
+        self.f_vol_ratio.setToolTip("Max ratio of the last 5 days' volume to the 50-day average.\n"
+                                    "e.g. 1.00 = only pullbacks on below-average volume.")
+        f.addRow("Max recent vol / avg", self.f_vol_ratio)
+        self.f_slope = QComboBox()
+        for k, v in SLOPE_CHOICES.items():
+            self.f_slope.addItem(v, k)
+        self.f_slope.setToolTip("Direction of the touched MA over the last 5 bars.\n"
+                                "'With the trend' = rising MA for touches from above (pullbacks to support),\n"
+                                "falling MA for touches from below (rallies into resistance).")
+        self.f_slope.currentIndexChanged.connect(self._stock_filters_changed)
+        f.addRow("Touched MA slope", self.f_slope)
+        self.f_trend = QComboBox()
+        for k, v in TREND_CHOICES.items():
+            self.f_trend.addItem(v, k)
+        self.f_trend.currentIndexChanged.connect(self._stock_filters_changed)
+        f.addRow("Trend", self.f_trend)
+        self.f_sector = QComboBox()
+        self.f_sector.addItem("All sectors", "")
+        self.f_sector.currentIndexChanged.connect(self._stock_filters_changed)
+        f.addRow("Sector", self.f_sector)
+        reset = QPushButton("Reset stock filters")
+        reset.clicked.connect(self._reset_stock_filters)
+        f.addRow(reset)
+        for combo in (self.f_slope, self.f_trend, self.f_sector):
+            combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+            combo.setMinimumContentsLength(8)
+        return g
+
+    def _read_stock_filters(self) -> StockFilters:
+        return StockFilters(
+            min_adr=self.f_min_adr.value(), max_adr=self.f_max_adr.value(),
+            min_dollar_vol_m=self.f_dollar_vol.value(), max_price=self.f_max_price.value(),
+            max_off_high=self.f_off_high.value(), min_rs=self.f_min_rs.value(),
+            max_vol_ratio=self.f_vol_ratio.value(), ma_slope=self.f_slope.currentData(),
+            trend=self.f_trend.currentData(), sector=self.f_sector.currentData() or "",
+        )
+
+    def _write_stock_filters(self, sf: StockFilters):
+        self._loading_filters = True
+        self.f_min_adr.setValue(sf.min_adr)
+        self.f_max_adr.setValue(sf.max_adr)
+        self.f_dollar_vol.setValue(sf.min_dollar_vol_m)
+        self.f_max_price.setValue(sf.max_price)
+        self.f_off_high.setValue(sf.max_off_high)
+        self.f_min_rs.setValue(sf.min_rs)
+        self.f_vol_ratio.setValue(sf.max_vol_ratio)
+        self.f_slope.setCurrentIndex(max(0, self.f_slope.findData(sf.ma_slope)))
+        self.f_trend.setCurrentIndex(max(0, self.f_trend.findData(sf.trend)))
+        if sf.sector and self.f_sector.findData(sf.sector) < 0:
+            self.f_sector.addItem(sf.sector, sf.sector)
+        self.f_sector.setCurrentIndex(max(0, self.f_sector.findData(sf.sector)))
+        self._loading_filters = False
+        self._stock_filters_changed()
+
+    def _stock_filters_changed(self, *_):
+        if getattr(self, "_loading_filters", False) or not hasattr(self, "proxy"):
+            return
+        sf = self._read_stock_filters()
+        self.stock_filters = sf
+        n = sf.active_count()
+        self.stock_group.setTitle(f"Stock filters ({n} on)" if n else "Stock filters")
+        self.proxy.set_stock_filters(sf)
+        self._apply_filters()
+
+    def _reset_stock_filters(self):
+        self._write_stock_filters(StockFilters())
+
+    def _update_sector_choices(self, hits: list[Hit]):
+        current = self.f_sector.currentData() or ""
+        sectors = sorted({h.sector for h in hits if h.sector and h.sector.lower() not in ("nan", "demo")})
+        self._loading_filters = True
+        self.f_sector.clear()
+        self.f_sector.addItem("All sectors", "")
+        for sec in sectors:
+            self.f_sector.addItem(sec, sec)
+        if current and self.f_sector.findData(current) < 0:
+            self.f_sector.addItem(current, current)
+        self.f_sector.setCurrentIndex(max(0, self.f_sector.findData(current)))
+        self._loading_filters = False
+
+    # -- column visibility --------------------------------------------------
+    def _header_menu(self, pos):
+        m = QMenu(self)
+        hidden = set(self.settings.hidden_columns)
+        for i, (title, attr) in enumerate(COLUMNS):
+            if attr == "ticker":
+                continue
+            act = m.addAction(title)
+            act.setCheckable(True)
+            act.setChecked(attr not in hidden)
+            act.toggled.connect(lambda on, a=attr, c=i: self._set_column_visible(a, c, on))
+        m.addSeparator()
+        m.addAction("Show all columns", self._show_all_columns)
+        m.exec(self.table.horizontalHeader().mapToGlobal(pos))
+
+    def _set_column_visible(self, attr: str, col: int, visible: bool):
+        hidden = [a for a in self.settings.hidden_columns if a != attr]
+        if not visible:
+            hidden.append(attr)
+        self.settings.hidden_columns = hidden
+        self.table.setColumnHidden(col, not visible)
+
+    def _show_all_columns(self):
+        self.settings.hidden_columns = []
+        for i in range(len(COLUMNS)):
+            self.table.setColumnHidden(i, False)
+
+    def _apply_hidden_columns(self):
+        hidden = set(self.settings.hidden_columns)
+        for i, (_, attr) in enumerate(COLUMNS):
+            self.table.setColumnHidden(i, attr in hidden)
 
     # -- alerts panel -------------------------------------------------------
     def _build_alerts_panel(self) -> QWidget:
@@ -837,6 +1073,8 @@ class MainWindow(QMainWindow):
         self.notify_check.setChecked(s.notify)
         self.notify_mode.setCurrentIndex(max(0, self.notify_mode.findData(s.notify_mode)))
         self.min_away.setValue(s.scan.min_bars_away)
+        self._write_stock_filters(StockFilters.from_dict(s.stock_filters))
+        self._apply_hidden_columns()
         self.theme_combo.setCurrentText(s.theme if s.theme in THEMES else "Dark")
         self.font_spin.setValue(s.font_pt)
 
@@ -858,6 +1096,7 @@ class MainWindow(QMainWindow):
         s.notify = self.notify_check.isChecked()
         s.notify_mode = self.notify_mode.currentData()
         s.scan.min_bars_away = self.min_away.value()
+        s.stock_filters = self._read_stock_filters().to_dict()
         s.theme = self.theme_combo.currentText()
         s.font_pt = self.font_spin.value()
         return s
@@ -996,14 +1235,18 @@ class MainWindow(QMainWindow):
             if self._scan_cfg.timeframe != "1d":
                 hint += " On weekly/monthly bars, long MAs (e.g. 200) need years of history, so younger stocks are skipped."
             self.chart.clear(hint)
-        new_alerts = self.alert_log.process(hits)
+        self._update_sector_choices(hits)
+        self._stock_filters_changed()
+        # Only stocks that pass the stock filters can raise alerts.
+        alert_hits = [h for h in hits if passes(h, self.stock_filters)]
+        new_alerts = self.alert_log.process(alert_hits)
         if new_alerts:
             self.unread_alerts += len(new_alerts) if self.bottom_tabs.currentIndex() != 1 else 0
             firsts = sum(a.kind == "first_touch" for a in new_alerts)
             self.status.showMessage(
                 f"{msg}   ·   New alerts: {firsts} first touches, {len(new_alerts) - firsts} approaching.")
         self._refresh_alerts_table()
-        self._notify(hits, new_keys, new_alerts)
+        self._notify(alert_hits, new_keys, new_alerts)
         self._update_auto_timer()
 
     def _notify(self, hits: list[Hit], new_keys: set, new_alerts: list[Alert]):

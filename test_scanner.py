@@ -407,3 +407,75 @@ def test_new_settings_roundtrip(tmp_path):
     save_settings(tmp_path / "s.json", s)
     t = load_settings(tmp_path / "s.json")
     assert t.scan.min_bars_away == 8 and t.notify_mode == "first_touch"
+
+
+# --- stock metrics + filters --------------------------------------------------
+
+def test_adr_and_dollar_volume():
+    from scanner import daily_metrics
+    closes = np.full(60, 100.0)
+    df = frame(closes, highs=closes * 1.05, lows=closes, volume=2_000_000)
+    m = daily_metrics(df)
+    assert m["adr_pct"] == pytest.approx(5.0)
+    assert m["dollar_volume"] == pytest.approx(200_000_000)
+    assert m["vol_ratio"] == pytest.approx(1.0)
+
+
+def test_volume_dry_up_ratio():
+    from scanner import daily_metrics
+    df = frame(np.full(60, 50.0), volume=1_000_000)
+    df.iloc[-5:, df.columns.get_loc("Volume")] = 500_000
+    assert daily_metrics(df)["vol_ratio"] == pytest.approx(0.5)
+
+
+def test_rs_rank_orders_stocks_by_strength():
+    from scanner import rank_percentiles, rs_score
+    up = frame(np.linspace(50, 100, 300))
+    flat = frame(np.full(300, 75.0))
+    down = frame(np.linspace(100, 50, 300))
+    scores = {t: rs_score(d, "1d") for t, d in (("UP", up), ("FLAT", flat), ("DOWN", down))}
+    assert scores["UP"] > scores["FLAT"] > scores["DOWN"]
+    ranks = rank_percentiles(scores)
+    assert ranks == {"UP": 99, "FLAT": 50, "DOWN": 1}
+
+
+def test_hit_carries_metrics_and_trend():
+    path = BASE + [95, 95, 95, 103, 105, 106, 107, 100.2]
+    h = scan_symbol("M", daily(path), flat_ma_cfg())[0]
+    assert h.adr_pct > 0 and h.dollar_volume > 0
+    assert h.above_trend_ma == 1          # last close 100.2 vs 200 SMA ~100.08
+    assert h.off_high_pct == pytest.approx((107.5 - 100.2) / 107.5 * 100)
+    assert h.ma_slope_pct > 0             # 200 SMA rose slightly over the last 5 bars
+
+
+def test_stock_filters():
+    from filters import StockFilters, passes
+    path = BASE + [95, 95, 95, 103, 105, 106, 107, 100.2]
+    h = scan_symbol("F", daily(path), flat_ma_cfg())[0]
+    h.rs_rank, h.sector = 85, "Technology"
+    assert passes(h, StockFilters())
+    assert passes(h, StockFilters(min_adr=0.5, max_adr=5, min_rs=80, max_off_high=10,
+                                  ma_slope="with_side", trend="above200", sector="Technology"))
+    assert not passes(h, StockFilters(min_adr=5))
+    assert not passes(h, StockFilters(min_rs=90))
+    assert not passes(h, StockFilters(max_price=50))
+    assert not passes(h, StockFilters(ma_slope="falling"))
+    assert not passes(h, StockFilters(trend="below200"))
+    assert not passes(h, StockFilters(sector="Energy"))
+    assert not passes(h, StockFilters(min_dollar_vol_m=1000))
+    h.adr_pct = float("nan")
+    assert not passes(h, StockFilters(min_adr=1))    # unknown data never passes an active filter
+    assert StockFilters(min_adr=3, trend="stacked_up").active_count() == 2
+    assert StockFilters.from_dict({"min_adr": "4.5", "trend": "bogus"}).min_adr == 4.5
+    assert StockFilters.from_dict({"trend": "bogus"}).trend == "any"
+
+
+def test_weekly_scan_uses_daily_data_for_adr():
+    from scanner import scan_universe
+    weekly = market_data.demo_history(["AAA"], timeframe="1wk")
+    d = market_data.demo_history(["AAA"], bars=120, timeframe="1d")
+    cfg = ScanConfig(timeframe="1wk", lookback_days=10, tolerance_pct=5, min_price=0, min_avg_volume=0)
+    with_daily = scan_universe(weekly, cfg, daily=d)
+    without = scan_universe(weekly, cfg)
+    assert with_daily and all(np.isfinite(h.adr_pct) for h in with_daily)
+    assert all(np.isnan(h.adr_pct) for h in without)

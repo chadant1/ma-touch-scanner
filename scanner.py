@@ -197,6 +197,16 @@ class Hit:
     heading: str = ""      # "Toward MA" or "Away from MA" (last few bars)
     run_start: pd.Timestamp | None = None   # bar where the current side began (cross)
     history_limited: bool = False           # side began before the downloaded history
+    # --- stock metrics (used by the instant result filters) ---
+    adr_pct: float = float("nan")        # average daily range %, last 20 days
+    dollar_volume: float = float("nan")  # average daily $ volume, last 20 days
+    vol_ratio: float = float("nan")      # last 5 days' avg volume / prior 50 days' avg
+    off_high_pct: float = float("nan")   # % below the 52-week high
+    rs_score: float = float("nan")       # weighted 3/6/9/12-month return
+    rs_rank: int = 0                     # 1-99 percentile of rs_score among scanned stocks (0 = n/a)
+    ma_slope_pct: float = float("nan")   # % change of the touched MA over the last 5 bars
+    above_trend_ma: int = 0              # +1 above its 200 SMA, -1 below, 0 not enough history
+    stacked: str = ""                    # "up" (shorter MAs above longer), "down", or ""
     name: str = ""
     sector: str = ""
     indexes: str = ""
@@ -368,8 +378,73 @@ def describe_bar(h: TouchHistory, i: int, status: str, min_away: int) -> dict:
     return out
 
 
-def scan_symbol(ticker: str, df: pd.DataFrame, cfg: ScanConfig) -> list[Hit]:
-    """Return one Hit per enabled MA the stock touched or came close to."""
+# ---------------------------------------------------------------------------
+# Stock metrics for filtering
+# ---------------------------------------------------------------------------
+
+ADR_DAYS = 20
+SLOPE_BARS = 5
+TREND_MA = 200
+
+
+def daily_metrics(daily: pd.DataFrame | None) -> dict:
+    """ADR %, average $ volume and recent-volume ratio from *daily* bars."""
+    out = {"adr_pct": float("nan"), "dollar_volume": float("nan"), "vol_ratio": float("nan")}
+    d = clean_frame(daily) if daily is not None else pd.DataFrame()
+    if len(d) < 2:
+        return out
+    tail = d.tail(ADR_DAYS)
+    lows = tail["Low"].replace(0, np.nan)
+    out["adr_pct"] = float(((tail["High"] / lows - 1.0) * 100.0).mean())
+    if d["Volume"].notna().any():
+        out["dollar_volume"] = float((tail["Close"] * tail["Volume"]).mean())
+        vol = d["Volume"].astype(float)
+        if len(vol) >= 20:
+            recent = vol.tail(5).mean()
+            prior = vol.iloc[:-5].tail(50).mean()
+            if prior and np.isfinite(prior):
+                out["vol_ratio"] = float(recent / prior)
+    return out
+
+
+def rs_score(df: pd.DataFrame, timeframe: str) -> float:
+    """IBD-style weighted return: 40% last 3 months + 20% each for 6, 9 and 12 months."""
+    d = clean_frame(df)
+    per_year = {"1d": 252, "1wk": 52, "1mo": 12}.get(timeframe, 252)
+    closes = d["Close"].to_numpy(dtype=float) if len(d) else np.array([])
+    q = per_year // 4
+    if len(closes) <= q:
+        return float("nan")
+    weights = [(q, 0.4), (2 * q, 0.2), (3 * q, 0.2), (4 * q, 0.2)]
+    total, wsum = 0.0, 0.0
+    for bars, w in weights:
+        if len(closes) > bars and closes[-1 - bars] > 0:
+            total += w * (closes[-1] / closes[-1 - bars] - 1.0)
+            wsum += w
+    return total / wsum * 100.0 if wsum else float("nan")
+
+
+def rank_percentiles(scores: dict[str, float]) -> dict[str, int]:
+    """Map each score to a 1-99 percentile rank among the valid scores."""
+    valid = {k: v for k, v in scores.items() if np.isfinite(v)}
+    if not valid:
+        return {}
+    ser = pd.Series(valid)
+    if len(ser) == 1:
+        return {ser.index[0]: 50}
+    pct = ser.rank(pct=True, method="average")
+    lo, hi = pct.min(), pct.max()
+    scaled = 1 + (pct - lo) / (hi - lo) * 98 if hi > lo else pct * 0 + 50
+    return {k: int(round(v)) for k, v in scaled.items()}
+
+
+def scan_symbol(ticker: str, df: pd.DataFrame, cfg: ScanConfig,
+                daily: pd.DataFrame | None = None) -> list[Hit]:
+    """Return one Hit per enabled MA the stock touched or came close to.
+
+    `daily` is daily data for ADR / $ volume when the scan timeframe is weekly or
+    monthly; on the daily timeframe `df` itself is used.
+    """
     df = clean_frame(df)
     if len(df) < 2:
         return []
@@ -399,11 +474,32 @@ def scan_symbol(ticker: str, df: pd.DataFrame, cfg: ScanConfig) -> list[Hit]:
     lows = df["Low"].to_numpy(dtype=float)
     dates = df.index
 
+    # Stock-level metrics (shared by every MA row of this stock).
+    metrics = daily_metrics(df if cfg.timeframe == "1d" else daily)
+    per_year = {"1d": 252, "1wk": 52, "1mo": 12}.get(cfg.timeframe, 252)
+    high_52w = float(np.nanmax(highs[-per_year:]))
+    metrics["off_high_pct"] = (high_52w - last_close) / high_52w * 100.0 if high_52w > 0 else float("nan")
+    metrics["rs_score"] = rs_score(df, cfg.timeframe)
+    above_trend = 0
+    if len(df) >= TREND_MA:
+        trend_ma = float(df["Close"].tail(TREND_MA).mean())
+        above_trend = 1 if last_close > trend_ma else -1
+    ma_cache = {spec.label: compute_ma(df, spec.ma_type, spec.period).to_numpy(dtype=float)
+                for spec in cfg.enabled_mas() if 1 <= spec.period <= len(df)}
+    stacked = ""
+    ordered = sorted((s for s in cfg.enabled_mas() if s.label in ma_cache), key=lambda s: s.period)
+    last_vals = [ma_cache[s.label][-1] for s in ordered]
+    if len(last_vals) >= 2 and all(np.isfinite(last_vals)):
+        if all(a > b for a, b in zip(last_vals, last_vals[1:])):
+            stacked = "up"
+        elif all(a < b for a, b in zip(last_vals, last_vals[1:])):
+            stacked = "down"
+
     hits: list[Hit] = []
     for spec in cfg.enabled_mas():
-        if spec.period < 1 or len(df) < spec.period:
+        if spec.label not in ma_cache:
             continue
-        ma = compute_ma(df, spec.ma_type, spec.period).to_numpy(dtype=float)
+        ma = ma_cache[spec.label]
         ma_last = ma[-1]
         if not np.isfinite(ma_last) or ma_last <= 0:
             continue
@@ -482,6 +578,12 @@ def scan_symbol(ticker: str, df: pd.DataFrame, cfg: ScanConfig) -> list[Hit]:
             heading=heading,
             run_start=pd.Timestamp(dates[rs]) if rs >= 0 else None,
             history_limited=info["history_limited"],
+            ma_slope_pct=(float(ma_last / ma[-1 - SLOPE_BARS] - 1.0) * 100.0
+                          if len(ma) > SLOPE_BARS and np.isfinite(ma[-1 - SLOPE_BARS]) and ma[-1 - SLOPE_BARS] > 0
+                          else float("nan")),
+            above_trend_ma=above_trend,
+            stacked=stacked,
+            **metrics,
         ))
     return hits
 
@@ -491,18 +593,25 @@ def scan_universe(
     cfg: ScanConfig,
     progress: Callable[[int, int], None] | None = None,
     cancelled: Callable[[], bool] | None = None,
+    daily: dict[str, pd.DataFrame] | None = None,
 ) -> list[Hit]:
     results: list[Hit] = []
+    scores: dict[str, float] = {}
     items = list(data.items())
     for k, (ticker, df) in enumerate(items, 1):
         if cancelled and cancelled():
             break
         try:
-            results.extend(scan_symbol(ticker, df, cfg))
+            scores[ticker] = rs_score(df, cfg.timeframe)
+            results.extend(scan_symbol(ticker, df, cfg, (daily or {}).get(ticker)))
         except Exception:  # one bad symbol should never stop the scan
             pass
         if progress and (k % 25 == 0 or k == len(items)):
             progress(k, len(items))
+    # Relative-strength rank compares each stock with everything that was scanned.
+    ranks = rank_percentiles(scores)
+    for h in results:
+        h.rs_rank = ranks.get(h.ticker, 0)
     # First touches and approaches first, then most recent, then closest.
     results.sort(key=lambda h: (not h.first, h.days_ago, h.closest_pct, h.ticker))
     return results

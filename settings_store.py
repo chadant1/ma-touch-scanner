@@ -20,6 +20,8 @@ class AppSettings:
     market_hours_only: bool = True
     notify: bool = True
     notify_mode: str = "first"          # "first", "first_touch" or "all"
+    stock_filters: dict = field(default_factory=dict)   # see filters.StockFilters
+    hidden_columns: list = field(default_factory=list)  # table columns the user hid
     geometry: str = ""                  # hex-encoded Qt window geometry
     splitter: str = ""
 
@@ -53,10 +55,15 @@ class AppSettings:
         )
         for key in ("indexes", "use_custom", "custom_tickers", "theme", "font_pt",
                     "auto_scan_minutes", "market_hours_only", "notify", "notify_mode",
+                    "stock_filters", "hidden_columns",
                     "geometry", "splitter"):
             if key in d:
                 setattr(s, key, d[key])
         s.font_pt = int(min(18, max(8, int(s.font_pt))))
+        if not isinstance(s.stock_filters, dict):
+            s.stock_filters = {}
+        if not isinstance(s.hidden_columns, list):
+            s.hidden_columns = []
         if s.notify_mode not in ("first", "first_touch", "all"):
             s.notify_mode = "first"
         return s
