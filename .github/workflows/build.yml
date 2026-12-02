@@ -1,35 +1,125 @@
 name: Build desktop app
 
-# Run it from the Actions tab ("Run workflow"), or push a tag like v1.0.0
-# to also publish a GitHub Release with the downloads attached.
+# Run it from the Actions tab ("Run workflow"), or publish a GitHub Release
+# to build everything and attach the downloads (Windows installer included) to it.
 on:
   workflow_dispatch:
-  push:
-    tags: ["v*"]
+  release:
+    types: [published]
 
 permissions:
   contents: write
 
+env:
+  PYI_FLAGS: >-
+    --noconfirm --exclude-module pyqtgraph.examples --exclude-module tkinter
+    --exclude-module PySide6.QtWebEngineCore --exclude-module PySide6.QtQuick
+    --exclude-module PySide6.QtQml --exclude-module PySide6.Qt3DCore
+    --exclude-module PySide6.QtMultimedia --exclude-module PySide6.QtPdf
+    --collect-all curl_cffi
+
 jobs:
-  build:
+  windows:
+    name: Windows (installer + portable)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller pytest
+
+      - name: Unit tests
+        run: python -m pytest -q
+
+      - name: Read version
+        id: ver
+        shell: bash
+        run: echo "version=$(python -c 'from version import __version__; print(__version__)')" >> "$GITHUB_OUTPUT"
+
+      - name: Build app folder (used by the installer)
+        shell: bash
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: pyinstaller $PYI_FLAGS --windowed --icon app.ico --name "MA Touch Scanner" main.py
+
+      - name: Build portable single-file exe
+        shell: bash
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: pyinstaller $PYI_FLAGS --onefile --windowed --icon app.ico --name "MA-Touch-Scanner-Portable" main.py
+
+      - name: Self-test both builds
+        shell: pwsh
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          foreach ($exe in @("dist\MA Touch Scanner\MA Touch Scanner.exe", "dist\MA-Touch-Scanner-Portable.exe")) {
+            $p = Start-Process -FilePath $exe -ArgumentList "--selftest" -Wait -PassThru
+            if ($p.ExitCode -ne 0) { throw "Self-test failed for $exe (exit code $($p.ExitCode))" }
+            Write-Host "Self-test passed: $exe"
+          }
+
+      - name: Build installer (Inno Setup)
+        shell: pwsh
+        run: |
+          $iscc = Get-ChildItem "${env:ProgramFiles(x86)}", "$env:ProgramFiles" -Filter ISCC.exe -Recurse -Depth 2 -ErrorAction SilentlyContinue | Select-Object -First 1
+          if (-not $iscc) {
+            choco install innosetup --no-progress -y | Out-Host
+            $iscc = Get-ChildItem "${env:ProgramFiles(x86)}", "$env:ProgramFiles" -Filter ISCC.exe -Recurse -Depth 2 -ErrorAction SilentlyContinue | Select-Object -First 1
+          }
+          if (-not $iscc) { throw "Inno Setup compiler not found" }
+          & $iscc.FullName "/DMyAppVersion=${{ steps.ver.outputs.version }}" installer.iss
+          if ($LASTEXITCODE -ne 0) { throw "ISCC failed" }
+
+      - name: Test the installer (silent install, run, uninstall)
+        shell: pwsh
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          $setup = Get-ChildItem dist -Filter "MA-Touch-Scanner-Setup-*.exe" | Select-Object -First 1
+          $dir = Join-Path $env:RUNNER_TEMP "MATS-install"
+          $p = Start-Process $setup.FullName -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/CURRENTUSER", "/DIR=`"$dir`"" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "Installer failed ($($p.ExitCode))" }
+          $p = Start-Process (Join-Path $dir "MA Touch Scanner.exe") -ArgumentList "--selftest" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "Installed app self-test failed ($($p.ExitCode))" }
+          $p = Start-Process (Join-Path $dir "unins000.exe") -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "Uninstaller failed ($($p.ExitCode))" }
+          Write-Host "Installer test passed: $($setup.Name)"
+
+      - name: Upload Windows downloads
+        uses: actions/upload-artifact@v4
+        with:
+          name: MA-Touch-Scanner-Windows
+          path: |
+            dist/MA-Touch-Scanner-Setup-*.exe
+            dist/MA-Touch-Scanner-Portable.exe
+          if-no-files-found: error
+
+      - name: Attach to release
+        if: github.event_name == 'release'
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/MA-Touch-Scanner-Setup-*.exe
+            dist/MA-Touch-Scanner-Portable.exe
+
+  other:
+    name: ${{ matrix.label }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - os: windows-latest
-            label: Windows
           - os: macos-latest
             label: macOS
           - os: ubuntu-latest
             label: Linux
     runs-on: ${{ matrix.os }}
-    env:
-      PYI_FLAGS: >-
-        --noconfirm --exclude-module pyqtgraph.examples --exclude-module tkinter
-        --exclude-module PySide6.QtWebEngineCore --exclude-module PySide6.QtQuick
-        --exclude-module PySide6.QtQml --exclude-module PySide6.Qt3DCore
-        --exclude-module PySide6.QtMultimedia --exclude-module PySide6.QtPdf
-        --collect-all curl_cffi
     steps:
       - uses: actions/checkout@v4
 
@@ -49,15 +139,6 @@ jobs:
       - name: Unit tests
         run: python -m pytest -q
 
-      - name: Build (Windows)
-        if: runner.os == 'Windows'
-        env:
-          QT_QPA_PLATFORM: offscreen
-        shell: bash
-        run: |
-          pyinstaller $PYI_FLAGS --onefile --windowed --name "MA-Touch-Scanner" main.py
-          mv dist/MA-Touch-Scanner.exe dist/MA-Touch-Scanner-Windows.exe
-
       - name: Build (macOS)
         if: runner.os == 'macOS'
         env:
@@ -75,30 +156,19 @@ jobs:
           pyinstaller $PYI_FLAGS --onefile --name MA-Touch-Scanner-Linux main.py
           ./dist/MA-Touch-Scanner-Linux --selftest
 
-      - name: Self-test (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        env:
-          QT_QPA_PLATFORM: offscreen
-        run: |
-          $p = Start-Process -FilePath "dist\MA-Touch-Scanner-Windows.exe" -ArgumentList "--selftest" -Wait -PassThru
-          if ($p.ExitCode -ne 0) { throw "Self-test failed with exit code $($p.ExitCode)" }
-
       - name: Upload build
         uses: actions/upload-artifact@v4
         with:
           name: MA-Touch-Scanner-${{ matrix.label }}
           path: |
-            dist/MA-Touch-Scanner-Windows.exe
             dist/MA-Touch-Scanner-macOS.zip
             dist/MA-Touch-Scanner-Linux
           if-no-files-found: error
 
       - name: Attach to release
-        if: startsWith(github.ref, 'refs/tags/')
+        if: github.event_name == 'release'
         uses: softprops/action-gh-release@v2
         with:
           files: |
-            dist/MA-Touch-Scanner-Windows.exe
             dist/MA-Touch-Scanner-macOS.zip
             dist/MA-Touch-Scanner-Linux
