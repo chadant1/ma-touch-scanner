@@ -479,3 +479,17 @@ def test_weekly_scan_uses_daily_data_for_adr():
     without = scan_universe(weekly, cfg)
     assert with_daily and all(np.isfinite(h.adr_pct) for h in with_daily)
     assert all(np.isnan(h.adr_pct) for h in without)
+
+
+def test_download_keeps_the_start_date_for_every_batch(monkeypatch):
+    import sys
+    import types
+    calls = []
+
+    def fake_download(chunk, **kwargs):
+        calls.append((list(chunk), kwargs["start"]))
+        return pd.DataFrame()
+
+    monkeypatch.setitem(sys.modules, "yfinance", types.SimpleNamespace(download=fake_download))
+    market_data.download_history(["A", "B", "C"], "2024-01-02", chunk_size=2)
+    assert calls == [(["A", "B"], "2024-01-02"), (["C"], "2024-01-02")]

@@ -94,10 +94,10 @@ def download_history(
 
     frames: dict[str, pd.DataFrame] = {}
     total = len(tickers)
-    for start in range(0, total, chunk_size):
+    for offset in range(0, total, chunk_size):
         if cancelled and cancelled():
             break
-        chunk = tickers[start:start + chunk_size]
+        chunk = tickers[offset:offset + chunk_size]
         for attempt in range(3):
             try:
                 raw = yf.download(
@@ -110,7 +110,7 @@ def download_history(
             except Exception:
                 time.sleep(2 * (attempt + 1))
         if progress:
-            progress(min(start + chunk_size, total), total)
+            progress(min(offset + chunk_size, total), total)
     failed = [t for t in tickers if t not in frames]
     return frames, failed
 
