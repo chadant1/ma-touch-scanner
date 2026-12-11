@@ -119,10 +119,13 @@ These live in the **Stock filters** box on the left. They update the results ins
 | **Min RS rank** | Relative strength 1–99 versus every stock in the scan, from the weighted 3/6/9/12-month price change (40/20/20/20). 80+ = top fifth. |
 | **Max recent vol / avg** | Last 5 days' average volume ÷ 50-day average. Below 1.0 means volume is drying up, which is often seen in orderly pullbacks. |
 | **Touched MA slope** | Rising, falling, or **with the trend**: a rising MA for touches from above, a falling MA for touches from below. |
-| **Trend** | Above / below its 200 SMA, or your enabled MAs **stacked up** (shortest above longest) or **stacked down**. |
+| **Trend** | Above / below its 200 SMA, your enabled MAs **stacked up** or **stacked down**, or **with the touch** (default): stacked up for a touch from above, down for a touch from below. |
+| **Min clean bars before touch** (default 10) | Clear bars on the trend side just before the touch. Removes stocks that keep crossing and touching the MA (hanging around). |
+| **Max touch number** (default 1) | 1 = first touch only. Includes stocks approaching that touch. |
+| **Max distance to MA** | Distance from the MA to the last close, in average daily ranges (ADR). Under 1.0 = within one typical day's move, a good early-warning filter. |
 | **Sector** | Limit results to one sector (filled in from the scan results). |
 
-Each of these also has a column in the table (ADR %, $ Vol, RS, Off high %, Vol 5d/50d, MA slope %, 200 SMA, MA stack), so you can sort by it.
+Each of these also has a column in the table (ADR %, Dist (ADR), $ Vol, RS, Off high %, Vol 5d/50d, MA slope %, 200 SMA, MA stack, Clean bars), so you can sort by it. Settings saved by earlier versions keep their own values; click **Reset stock filters** to use the new first-touch defaults.
 
 The **Minimum price**, **Min avg volume** and look-back settings under *Touch rules* are applied during the scan, so changing those needs a new scan.
 

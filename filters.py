@@ -23,6 +23,7 @@ TREND_CHOICES = {
     "below200": "Below its 200 SMA",
     "stacked_up": "MAs stacked up (short > long)",
     "stacked_down": "MAs stacked down (short < long)",
+    "with_side": "MAs stacked with the touch (up if from above, down if from below)",
 }
 
 
@@ -36,8 +37,12 @@ class StockFilters:
     min_rs: int = 0                # RS rank 1-99, 0 = off
     max_vol_ratio: float = 0.0     # recent 5-day volume / 50-day average, 0 = off
     ma_slope: str = "any"          # see SLOPE_CHOICES
-    trend: str = "any"             # see TREND_CHOICES
+    trend: str = "with_side"       # see TREND_CHOICES
     sector: str = ""               # "" = all sectors
+    # First-touch filters (new defaults: first touch from above or below in a trend)
+    min_clean_bars: int = 10       # clear bars on this side before the touch, 0 = off
+    max_touch_number: int = 1      # 1 = first touch only, 0 = off
+    max_dist_adr: float = 0.0      # distance from the MA in average daily ranges, 0 = off
 
     @classmethod
     def from_dict(cls, d: dict | None) -> "StockFilters":
@@ -105,6 +110,16 @@ def passes(h: Hit, f: StockFilters) -> bool:
     if f.trend == "stacked_up" and h.stacked != "up":
         return False
     if f.trend == "stacked_down" and h.stacked != "down":
+        return False
+    if f.trend == "with_side":
+        # Pullbacks to support need MAs stacked up; rallies into resistance need them stacked down.
+        if h.stacked != ("up" if h.approach == "From above" else "down"):
+            return False
+    if f.min_clean_bars > 0 and h.clean_bars < f.min_clean_bars:
+        return False
+    if f.max_touch_number > 0 and (h.touch_index == 0 or h.touch_index > f.max_touch_number):
+        return False
+    if f.max_dist_adr > 0 and (_missing(h.dist_adr) or h.dist_adr > f.max_dist_adr):
         return False
     if f.sector and h.sector != f.sector:
         return False

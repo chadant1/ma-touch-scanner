@@ -213,9 +213,11 @@ COLUMNS = [
     ("From", "approach"), ("When", "days_ago"), ("Last", "last_close"), ("Chg %", "change_pct"),
     ("MA value", "ma_value"), ("vs MA %", "distance_pct"), ("Closest %", "closest_pct"),
     ("Heading", "heading"), ("MA slope %", "ma_slope_pct"), ("ADR %", "adr_pct"),
+    ("Dist (ADR)", "dist_adr"),
     ("$ Vol", "dollar_volume"), ("RS", "rs_rank"), ("Off high %", "off_high_pct"),
     ("Vol 5d/50d", "vol_ratio"), ("200 SMA", "above_trend_ma"), ("MA stack", "stacked"),
-    ("Bars on side", "bars_on_side"), ("Status", "status"), ("Side now", "side"),
+    ("Bars on side", "bars_on_side"), ("Clean bars", "clean_bars"),
+    ("Status", "status"), ("Side now", "side"),
     ("Bars hit", "hits_in_window"), ("Avg daily vol", "avg_volume"),
     ("Sector", "sector"), ("Index", "indexes"),
 ]
@@ -242,6 +244,10 @@ TOOLTIPS = {
     "RS": "Relative strength rank 1-99 versus every stock in this scan, from the weighted "
           "3/6/9/12-month price change (40/20/20/20). 99 = strongest.",
     "Off high %": "How far the last price is below the 52-week high",
+    "Dist (ADR)": "Distance from the MA to the last close, in average daily ranges (ADR). "
+                  "Under 1.0 = within one typical day's move of the MA: early warning.",
+    "Clean bars": "Clear bars on this side of the MA just before the touch (for an approaching touch, "
+                  "the bars so far). Higher = a cleaner trend before the pullback.",
     "Vol 5d/50d": "Average volume of the last 5 days divided by the 50-day average. "
                   "Below 1.0 = volume drying up (often seen in orderly pullbacks).",
     "200 SMA": "Is the last price above or below the stock's 200-bar simple moving average?",
@@ -348,9 +354,11 @@ class ResultsModel(QAbstractTableModel):
                 return f"{v:.2f}%"
             if attr == "avg_volume":
                 return _fmt_volume(v)
-            if attr in ("adr_pct", "off_high_pct", "ma_slope_pct", "vol_ratio", "dollar_volume"):
+            if attr in ("adr_pct", "off_high_pct", "ma_slope_pct", "vol_ratio", "dollar_volume", "dist_adr"):
                 if v != v:
                     return "–"
+                if attr == "dist_adr":
+                    return f"{v:.2f} ADR"
                 if attr == "adr_pct":
                     return f"{v:.2f}%"
                 if attr == "off_high_pct":
@@ -816,6 +824,25 @@ class MainWindow(QMainWindow):
         self.f_min_rs.setToolTip("Minimum relative-strength rank (1-99) versus all stocks in the scan")
         self.f_min_rs.valueChanged.connect(self._stock_filters_changed)
         f.addRow("Min RS rank", self.f_min_rs)
+        self.f_clean = QSpinBox()
+        self.f_clean.setRange(0, 60)
+        self.f_clean.setSpecialValueText("Off")
+        self.f_clean.setSuffix(" bars")
+        self.f_clean.setToolTip("Require this many clear bars on the trend side before the touch.\n"
+                                "Removes stocks that keep crossing and touching the MA (hanging around).")
+        self.f_clean.valueChanged.connect(self._stock_filters_changed)
+        f.addRow("Min clean bars before touch", self.f_clean)
+        self.f_touch_max = QSpinBox()
+        self.f_touch_max.setRange(0, 10)
+        self.f_touch_max.setSpecialValueText("Off")
+        self.f_touch_max.setToolTip("Only touches numbered this or lower. 1 = first touch only.\n"
+                                    "Includes stocks approaching that touch.")
+        self.f_touch_max.valueChanged.connect(self._stock_filters_changed)
+        f.addRow("Max touch number", self.f_touch_max)
+        self.f_dist_adr = dspin(0, 10, 0.1, 2, " ADR")
+        self.f_dist_adr.setToolTip("Only stocks within this distance of the MA, in average daily ranges.\n"
+                                   "e.g. 1.0 = within one typical day's move (early warning).")
+        f.addRow("Max distance to MA", self.f_dist_adr)
         self.f_vol_ratio = dspin(0, 5, 0.1, 2, " ×")
         self.f_vol_ratio.setToolTip("Max ratio of the last 5 days' volume to the 50-day average.\n"
                                     "e.g. 1.00 = only pullbacks on below-average volume.")
@@ -852,6 +879,8 @@ class MainWindow(QMainWindow):
             max_off_high=self.f_off_high.value(), min_rs=self.f_min_rs.value(),
             max_vol_ratio=self.f_vol_ratio.value(), ma_slope=self.f_slope.currentData(),
             trend=self.f_trend.currentData(), sector=self.f_sector.currentData() or "",
+            min_clean_bars=self.f_clean.value(), max_touch_number=self.f_touch_max.value(),
+            max_dist_adr=self.f_dist_adr.value(),
         )
 
     def _write_stock_filters(self, sf: StockFilters):
@@ -863,6 +892,9 @@ class MainWindow(QMainWindow):
         self.f_off_high.setValue(sf.max_off_high)
         self.f_min_rs.setValue(sf.min_rs)
         self.f_vol_ratio.setValue(sf.max_vol_ratio)
+        self.f_clean.setValue(sf.min_clean_bars)
+        self.f_touch_max.setValue(sf.max_touch_number)
+        self.f_dist_adr.setValue(sf.max_dist_adr)
         self.f_slope.setCurrentIndex(max(0, self.f_slope.findData(sf.ma_slope)))
         self.f_trend.setCurrentIndex(max(0, self.f_trend.findData(sf.trend)))
         if sf.sector and self.f_sector.findData(sf.sector) < 0:

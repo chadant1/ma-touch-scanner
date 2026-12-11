@@ -197,6 +197,8 @@ class Hit:
     heading: str = ""      # "Toward MA" or "Away from MA" (last few bars)
     run_start: pd.Timestamp | None = None   # bar where the current side began (cross)
     history_limited: bool = False           # side began before the downloaded history
+    touch_index: int = 0   # numbered touch this bar is (or is about to be); 0 = none yet
+    clean_bars: int = 0    # clear bars on this side just before the touch (or now, if approaching)
     # --- stock metrics (used by the instant result filters) ---
     adr_pct: float = float("nan")        # average daily range %, last 20 days
     dollar_volume: float = float("nan")  # average daily $ volume, last 20 days
@@ -207,6 +209,7 @@ class Hit:
     ma_slope_pct: float = float("nan")   # % change of the touched MA over the last 5 bars
     above_trend_ma: int = 0              # +1 above its 200 SMA, -1 below, 0 not enough history
     stacked: str = ""                    # "up" (shorter MAs above longer), "down", or ""
+    dist_adr: float = float("nan")       # distance from the MA in average daily ranges
     name: str = ""
     sector: str = ""
     indexes: str = ""
@@ -282,6 +285,7 @@ class TouchHistory:
     run_start: np.ndarray    # index of the bar where the current run started
     away: np.ndarray         # consecutive bars clear of the MA, after this bar
     first_valid: int         # first bar with an MA value
+    clean: np.ndarray        # on a touch bar: consecutive clear bars just before it
 
 
 def touch_history(lows, highs, closes, ma, basis: str, tol: float, min_away: int) -> TouchHistory:
@@ -294,6 +298,7 @@ def touch_history(lows, highs, closes, ma, basis: str, tol: float, min_away: int
     side_arr = np.zeros(n, int)
     run_start = np.full(n, -1)
     away = np.zeros(n, int)
+    clean = np.zeros(n, int)
     min_away = max(1, int(min_away))
 
     side = 0
@@ -324,6 +329,7 @@ def touch_history(lows, highs, closes, ma, basis: str, tol: float, min_away: int
             cross[i] = True
             side, start, cnt, streak = s, i, 0, 0
         elif t:                            # back at the MA
+            clean[i] = streak
             if streak >= min_away:
                 cnt += 1
                 new_touch[i] = True
@@ -334,7 +340,7 @@ def touch_history(lows, highs, closes, ma, basis: str, tol: float, min_away: int
         run_start[i] = start
         count[i] = cnt
         away[i] = streak
-    return TouchHistory(gap, touch, cross, new_touch, count, side_arr, run_start, away, first_valid)
+    return TouchHistory(gap, touch, cross, new_touch, count, side_arr, run_start, away, first_valid, clean)
 
 
 def describe_bar(h: TouchHistory, i: int, status: str, min_away: int) -> dict:
@@ -342,11 +348,12 @@ def describe_bar(h: TouchHistory, i: int, status: str, min_away: int) -> dict:
     side = int(h.side[i])
     start = int(h.run_start[i])
     out = {
-        "touch_number": 0, "first": False,
+        "touch_number": 0, "first": False, "touch_index": 0,
         "approach": "From above" if side > 0 else "From below",
         "bars_on_side": max(0, i - start),
         "run_start": start,
         "history_limited": start == h.first_valid,
+        "clean_bars": 0,
     }
     if status == "Crossed":
         out["event"] = "Crossed above" if side > 0 else "Crossed below"
@@ -357,11 +364,13 @@ def describe_bar(h: TouchHistory, i: int, status: str, min_away: int) -> dict:
         return out
     n = int(h.count[i])
     if status == "Touched":
+        out["clean_bars"] = int(h.clean[i])
         if n == 0:
             out["event"] = "Retest after cross"
         else:
             out["event"] = f"{ordinal(n)} touch"
             out["touch_number"] = n
+            out["touch_index"] = n
             out["first"] = n == 1
         return out
     # Near: price is close to the MA but has not reached it.
@@ -371,6 +380,8 @@ def describe_bar(h: TouchHistory, i: int, status: str, min_away: int) -> dict:
         out["touch_number"] = 0
         out["first"] = nxt == 1
         out["next_touch"] = nxt
+        out["touch_index"] = nxt
+        out["clean_bars"] = int(h.away[i])
     elif n == 0:
         out["event"] = "Near, just crossed"
     else:
@@ -495,6 +506,8 @@ def scan_symbol(ticker: str, df: pd.DataFrame, cfg: ScanConfig,
         elif all(a < b for a, b in zip(last_vals, last_vals[1:])):
             stacked = "down"
 
+    adr_price = last_close * metrics["adr_pct"] / 100.0 if metrics["adr_pct"] > 0 else float("nan")
+
     hits: list[Hit] = []
     for spec in cfg.enabled_mas():
         if spec.label not in ma_cache:
@@ -578,6 +591,10 @@ def scan_symbol(ticker: str, df: pd.DataFrame, cfg: ScanConfig,
             heading=heading,
             run_start=pd.Timestamp(dates[rs]) if rs >= 0 else None,
             history_limited=info["history_limited"],
+            touch_index=info["touch_index"],
+            clean_bars=info["clean_bars"],
+            dist_adr=(abs(last_close - ma_last) / adr_price if adr_price == adr_price and adr_price > 0
+                      else float("nan")),
             ma_slope_pct=(float(ma_last / ma[-1 - SLOPE_BARS] - 1.0) * 100.0
                           if len(ma) > SLOPE_BARS and np.isfinite(ma[-1 - SLOPE_BARS]) and ma[-1 - SLOPE_BARS] > 0
                           else float("nan")),

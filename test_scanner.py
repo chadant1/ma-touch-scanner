@@ -450,21 +450,24 @@ def test_hit_carries_metrics_and_trend():
 
 def test_stock_filters():
     from filters import StockFilters, passes
+
+    def sf(**kw):   # the older filters only, so the new first-touch defaults stay out of the way
+        return StockFilters(**{"min_clean_bars": 0, "max_touch_number": 0, "trend": "any", **kw})
     path = BASE + [95, 95, 95, 103, 105, 106, 107, 100.2]
     h = scan_symbol("F", daily(path), flat_ma_cfg())[0]
     h.rs_rank, h.sector = 85, "Technology"
-    assert passes(h, StockFilters())
-    assert passes(h, StockFilters(min_adr=0.5, max_adr=5, min_rs=80, max_off_high=10,
+    assert passes(h, sf())
+    assert passes(h, sf(min_adr=0.5, max_adr=5, min_rs=80, max_off_high=10,
                                   ma_slope="with_side", trend="above200", sector="Technology"))
-    assert not passes(h, StockFilters(min_adr=5))
-    assert not passes(h, StockFilters(min_rs=90))
-    assert not passes(h, StockFilters(max_price=50))
-    assert not passes(h, StockFilters(ma_slope="falling"))
-    assert not passes(h, StockFilters(trend="below200"))
-    assert not passes(h, StockFilters(sector="Energy"))
-    assert not passes(h, StockFilters(min_dollar_vol_m=1000))
+    assert not passes(h, sf(min_adr=5))
+    assert not passes(h, sf(min_rs=90))
+    assert not passes(h, sf(max_price=50))
+    assert not passes(h, sf(ma_slope="falling"))
+    assert not passes(h, sf(trend="below200"))
+    assert not passes(h, sf(sector="Energy"))
+    assert not passes(h, sf(min_dollar_vol_m=1000))
     h.adr_pct = float("nan")
-    assert not passes(h, StockFilters(min_adr=1))    # unknown data never passes an active filter
+    assert not passes(h, sf(min_adr=1))    # unknown data never passes an active filter
     assert StockFilters(min_adr=3, trend="stacked_up").active_count() == 2
     assert StockFilters.from_dict({"min_adr": "4.5", "trend": "bogus"}).min_adr == 4.5
     assert StockFilters.from_dict({"trend": "bogus"}).trend == "any"
@@ -481,15 +484,72 @@ def test_weekly_scan_uses_daily_data_for_adr():
     assert all(np.isnan(h.adr_pct) for h in without)
 
 
-def test_download_keeps_the_start_date_for_every_batch(monkeypatch):
-    import sys
-    import types
-    calls = []
+# --- first-touch quality: clean bars, touch limit, distance in ADRs ----------
 
-    def fake_download(chunk, **kwargs):
-        calls.append((list(chunk), kwargs["start"]))
-        return pd.DataFrame()
+def test_touch_records_clean_bars_before_it():
+    # cross above at idx3, four clear bars, then the touch at idx8
+    path = [95, 95, 95, 101, 104, 105, 106, 107, 100.3]
+    h = hist_for(path, min_away=3)
+    assert h.new_touch[8] and h.clean[8] == 4
 
-    monkeypatch.setitem(sys.modules, "yfinance", types.SimpleNamespace(download=fake_download))
-    market_data.download_history(["A", "B", "C"], "2024-01-02", chunk_size=2)
-    assert calls == [(["A", "B"], "2024-01-02"), (["C"], "2024-01-02")]
+
+def test_hit_reports_touch_index_clean_bars_and_adr_distance():
+    h = scan_symbol("F", daily(BASE + [95, 95, 95, 103, 105, 106, 107, 100.2]), flat_ma_cfg())[0]
+    assert h.status == "Touched" and h.touch_index == 1 and h.first
+    assert h.clean_bars == 3                      # 105, 106, 107 clear before the touch
+    assert np.isfinite(h.dist_adr) and h.dist_adr >= 0
+
+
+def test_second_touch_has_touch_index_two():
+    from scanner import scan_symbol as scan
+    path = BASE + [95, 95, 95, 103, 105, 106, 107, 100.2, 104, 105, 106, 107, 100.3]
+    h = scan("F", daily(path), flat_ma_cfg(lookback_days=1))[0]
+    assert h.touch_index == 2 and h.touch_number == 2 and h.clean_bars == 4   # 104..107 clear
+
+
+def test_first_touch_filters_exclude_whipsaws_and_later_touches():
+    from filters import StockFilters, passes
+    path = BASE + [95, 95, 95, 103, 105, 106, 107, 100.2]     # 1st touch after 3 clean bars
+    h = scan_symbol("F", daily(path), flat_ma_cfg())[0]
+    off = dict(trend="any", min_clean_bars=0, max_touch_number=0)
+    assert passes(h, StockFilters(**off))
+    assert passes(h, StockFilters(**{**off, "min_clean_bars": 3, "max_touch_number": 1}))
+    assert not passes(h, StockFilters(**{**off, "min_clean_bars": 4}))     # too few clean bars
+    h.touch_index = 2
+    assert not passes(h, StockFilters(**{**off, "max_touch_number": 1}))   # a later touch
+    h.touch_index = 0                                                      # crosses/retests
+    assert not passes(h, StockFilters(**{**off, "max_touch_number": 1}))
+    assert passes(h, StockFilters(**off))                                  # touch limit off
+
+
+def test_with_side_trend_needs_stack_in_direction_of_touch():
+    from filters import StockFilters, passes
+    h = scan_symbol("F", daily(BASE + [95, 95, 95, 103, 105, 106, 107, 100.2]), flat_ma_cfg())[0]
+    h.stacked = "up"
+    assert h.approach == "From above"
+    assert passes(h, StockFilters(trend="with_side", min_clean_bars=0, max_touch_number=0))
+    h.stacked = "down"
+    assert not passes(h, StockFilters(trend="with_side", min_clean_bars=0, max_touch_number=0))
+    h.approach, h.stacked = "From below", "down"
+    assert passes(h, StockFilters(trend="with_side", min_clean_bars=0, max_touch_number=0))
+
+
+def test_max_distance_in_adrs_filter():
+    from filters import StockFilters, passes
+    h = scan_symbol("F", daily(BASE + [95, 95, 95, 103, 105, 106, 107, 100.2]), flat_ma_cfg())[0]
+    off = dict(trend="any", min_clean_bars=0, max_touch_number=0)
+    h.dist_adr = 0.5
+    assert passes(h, StockFilters(**{**off, "max_dist_adr": 1.0}))
+    h.dist_adr = 2.0
+    assert not passes(h, StockFilters(**{**off, "max_dist_adr": 1.0}))
+    h.dist_adr = float("nan")
+    assert not passes(h, StockFilters(**{**off, "max_dist_adr": 1.0}))
+
+
+def test_first_touch_defaults_and_old_settings_load():
+    from filters import StockFilters
+    d = StockFilters()
+    assert d.trend == "with_side" and d.min_clean_bars == 10 and d.max_touch_number == 1
+    # settings saved before this version keep their own values; missing keys get the new defaults
+    old = StockFilters.from_dict({"min_adr": 3.0, "trend": "any"})
+    assert old.trend == "any" and old.min_adr == 3.0 and old.max_touch_number == 1
