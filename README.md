@@ -22,6 +22,7 @@ A Windows desktop app (also runs on macOS and Linux) that scans the major US sto
 - **"Close within" tolerance.** A bar within X % of the MA counts as *near*. A bar whose high–low range crosses the MA counts as *touched*.
 - **Compare using** intraday highs/lows (wicks) or closing prices only. In close-only mode, a close that crosses the MA is shown as *Crossed*.
 - **Price now** filter: any side, above the MA (support tests / pullbacks), or below it (resistance tests).
+- **Wolfe Waves tab:** the Wolfe Wave Scanner (stocks in the 5th wave of a Wolfe wave) runs inside the program, in its own tab. Its code lives in `wolfe_app/`, and the tab builds the first time you open it.
 - **Companion apps as tabs:** the Cyclicals vs Defensives and Swing Screener sites open in their own tabs. Each loads its live GitHub Pages site the first time you open the tab, so it needs internet and shows its latest nightly data.
 - **Minimum price and minimum average daily volume** filters to skip illiquid names. Volume is converted to shares per day on every timeframe, so one setting works for all three.
 - **First-touch tracking:** each result says which touch it is since price last crossed the MA ("1st touch", "2nd touch", "Approaching 1st touch", "Crossed above"), and whether price is coming **from above** (pulling back to support) or **from below** (rallying into resistance). First touches are highlighted, listed first, and numbered on the chart. See [How first touches are counted](#how-first-touches-are-counted).

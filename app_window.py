@@ -11,6 +11,7 @@ from datetime import datetime
 from pathlib import Path
 
 from PySide6.QtWebEngineWidgets import QWebEngineView
+from wolfe_app.app_window import MainWindow as WolfeWindow
 from PySide6.QtCore import (QAbstractTableModel, QByteArray, QModelIndex, QObject, QPointF,
                             QSortFilterProxyModel, QStandardPaths, Qt, QThread, QTimer, QUrl, Signal)
 from PySide6.QtGui import (QAction, QBrush, QColor, QFont, QGuiApplication, QIcon, QPainter,
@@ -795,13 +796,27 @@ class MainWindow(QMainWindow):
             view = QWebEngineView()
             view.setProperty("app_url", url)
             self.app_tabs.addTab(view, title)
+        # Wolfe Wave Scanner: its window is built the first time you open the tab.
+        placeholder = QWidget()
+        placeholder.setProperty("lazy_wolfe", True)
+        self.app_tabs.addTab(placeholder, "Wolfe Waves")
         self.app_tabs.currentChanged.connect(self._load_web_tab)
         self.setCentralWidget(self.app_tabs)
 
     def _load_web_tab(self, index: int):
         if index in self._web_loaded or index == 0:
             return
-        view = self.app_tabs.widget(index)
+        widget = self.app_tabs.widget(index)
+        if widget.property("lazy_wolfe"):
+            self._web_loaded.add(index)
+            title = self.app_tabs.tabText(index)
+            window = WolfeWindow(demo=self.demo)
+            self.app_tabs.removeTab(index)
+            widget.deleteLater()
+            self.app_tabs.insertTab(index, window, title)
+            self.app_tabs.setCurrentIndex(index)
+            return
+        view = widget
         if isinstance(view, QWebEngineView):
             self._web_loaded.add(index)
             view.setUrl(QUrl(view.property("app_url")))
