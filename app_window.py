@@ -28,7 +28,7 @@ from alerts import Alert, AlertLog
 from filters import SLOPE_CHOICES, TREND_CHOICES, StockFilters, passes
 from chart_widget import ChartWidget
 from scanner import (BAR_UNITS, MA_DESCRIPTIONS, MA_TYPES, PRICE_BASIS, SIDES, TIMEFRAMES, Hit, MASpec,
-                     bars_ago_text, scan_universe)
+                     bar_label, bars_ago_text, scan_universe)
 from settings_store import AppSettings, load_settings, save_settings
 from themes import THEMES, Theme, build_palette, build_stylesheet, get_theme
 from version import __version__
@@ -422,6 +422,8 @@ class ResultsModel(QAbstractTableModel):
             if attr == "days_ago":
                 if h.timeframe == "1d":
                     return f"{h.status} on {h.bar_date:%a %b %d, %Y}"
+                if h.timeframe in ("1h", "4h"):
+                    return f"{h.status} on the bar starting {h.bar_date:%a %b %d, %Y %H:%M}"
                 unit = BAR_UNITS[h.timeframe][0]
                 return f"{h.status} on the {unit} bar dated {h.bar_date:%b %d, %Y}"
             if attr in ("event", "approach", "bars_on_side"):
@@ -1071,7 +1073,8 @@ class MainWindow(QMainWindow):
         one, many, _ = BAR_UNITS[tf]
         n = self.lookback.value()
         self.lookback.setSuffix(f" {one if n == 1 else many}")
-        latest = {"1d": "today only", "1wk": "this week only", "1mo": "this month only"}[tf]
+        latest = {"1d": "today only", "1wk": "this week only", "1mo": "this month only",
+                  "1h": "the latest hour only", "4h": "the latest 4-hour bar only"}.get(tf, "latest bar only")
         self.lookback.setToolTip(f"Look at the most recent N {many} (1 = {latest})")
 
     def _set_all_types(self, t: str):
@@ -1408,7 +1411,7 @@ class MainWindow(QMainWindow):
                 for _, attr in COLUMNS:
                     v = getattr(h, attr)
                     row.append(round(v, 4) if isinstance(v, float) else v)
-                w.writerow(row + [h.bar_date.strftime("%Y-%m-%d"), TIMEFRAMES.get(h.timeframe, h.timeframe)])
+                w.writerow(row + [bar_label(h.bar_date, h.timeframe), TIMEFRAMES.get(h.timeframe, h.timeframe)])
         self.status.showMessage(f"Saved {self.proxy.rowCount()} rows to {path}")
 
     # -- window -------------------------------------------------------------

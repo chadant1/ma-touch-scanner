@@ -10,9 +10,13 @@ import pandas as pd
 FIELDS = ["Open", "High", "Low", "Close", "Volume"]
 
 
-BARS_PER_YEAR = {"1d": 252, "1wk": 52, "1mo": 12}
-CALENDAR_DAYS_PER_BAR = {"1d": 365 / 252, "1wk": 7, "1mo": 30.44}
+BARS_PER_YEAR = {"1d": 252, "1wk": 52, "1mo": 12, "1h": 252 * 7, "4h": 252 * 2}
+CALENDAR_DAYS_PER_BAR = {"1d": 365 / 252, "1wk": 7, "1mo": 30.44,
+                         "1h": 365 / 252 / 7, "4h": 365 / 252 / 2}
 EXTRA_CONTEXT_YEARS = 1   # extra history so touches since the last cross can be counted
+# Hourly bars are only available from Yahoo for about the last 730 days.
+INTRADAY_TIMEFRAMES = ("1h", "4h")
+INTRADAY_MAX_DAYS = 720
 
 
 def history_bars(max_ma_period: int, timeframe: str = "1d") -> int:
@@ -25,6 +29,8 @@ def history_start(max_ma_period: int, timeframe: str = "1d", today: pd.Timestamp
     today = today or pd.Timestamp.today().normalize()
     days = history_bars(max_ma_period, timeframe) * CALENDAR_DAYS_PER_BAR.get(timeframe, 1.45) + 10
     floor = pd.Timestamp("1970-01-02")
+    if timeframe in INTRADAY_TIMEFRAMES:
+        floor = max(floor, today - pd.Timedelta(days=INTRADAY_MAX_DAYS))
     days = min(int(days), (today - floor).days)
     start = max(today - pd.Timedelta(days=days), floor)
     return start.strftime("%Y-%m-%d")
@@ -58,9 +64,40 @@ def split_download(raw: pd.DataFrame, tickers: list[str]) -> dict[str, pd.DataFr
     return out
 
 
+def resample_4h(df: pd.DataFrame) -> pd.DataFrame:
+    """Build 4-hour bars from hourly bars, one set per trading day.
+
+    A US session has seven hourly bars (9:30 to 15:30). The first four make the
+    9:30-13:30 bar and the last three the 13:30-16:00 bar, the same split most
+    charting platforms use.
+    """
+    if df.empty:
+        return df
+    idx = pd.DatetimeIndex(df.index)
+    days = idx.strftime("%Y-%m-%d")
+    pos = pd.Series(np.arange(len(df))).groupby(np.asarray(days)).cumcount().to_numpy()
+    keys = [f"{d}|{p // 4}" for d, p in zip(days, pos)]
+    spec = {"Open": "first", "High": "max", "Low": "min", "Close": "last", "Volume": "sum"}
+    spec = {k: v for k, v in spec.items() if k in df.columns}
+    grouped = df.groupby(keys, sort=False)
+    out = grouped.agg(spec)
+    starts = pd.Series(idx, index=keys).groupby(level=0, sort=False).first()
+    out.index = pd.DatetimeIndex(starts.to_numpy())
+    return out
+
+
+def finish_bars(df: pd.DataFrame, interval: str) -> pd.DataFrame:
+    """Turn a download into the bars the scanner uses for this interval."""
+    if interval == "4h":
+        return resample_4h(df)
+    if interval in INTRADAY_TIMEFRAMES:
+        return df
+    return merge_split_last_bar(df, interval)
+
+
 def merge_split_last_bar(df: pd.DataFrame, interval: str) -> pd.DataFrame:
     """Yahoo sometimes returns the in-progress week/month as two rows; merge them."""
-    if interval == "1d" or len(df) < 2:
+    if interval == "1d" or interval in INTRADAY_TIMEFRAMES or len(df) < 2:
         return df
     freq = "W-FRI" if interval == "1wk" else "M"
     a, b = df.index[-2], df.index[-1]
@@ -89,9 +126,13 @@ def download_history(
     progress: Callable[[int, int], None] | None = None,
     cancelled: Callable[[], bool] | None = None,
 ) -> tuple[dict[str, pd.DataFrame], list[str]]:
-    """Download daily bars in chunks. Returns (frames, failed_tickers)."""
+    """Download bars in chunks. Returns (frames, failed_tickers).
+
+    Yahoo has no 4-hour bars, so 4h downloads hourly bars and builds 4-hour bars from them.
+    """
     import yfinance as yf  # imported lazily: it is slow to import
 
+    download_interval = "1h" if interval == "4h" else interval
     frames: dict[str, pd.DataFrame] = {}
     total = len(tickers)
     for offset in range(0, total, chunk_size):
@@ -101,11 +142,11 @@ def download_history(
         for attempt in range(3):
             try:
                 raw = yf.download(
-                    chunk, start=start, interval=interval, group_by="ticker",
+                    chunk, start=start, interval=download_interval, group_by="ticker",
                     auto_adjust=True, threads=True, progress=False,
                 )
                 for t, f in split_download(raw, chunk).items():
-                    frames[t] = merge_split_last_bar(f, interval)
+                    frames[t] = finish_bars(f, interval)
                 break
             except Exception:
                 time.sleep(2 * (attempt + 1))
@@ -126,13 +167,16 @@ DEMO_TICKERS = [
 ]
 
 
-DEMO_FREQ = {"1d": "B", "1wk": "W-FRI", "1mo": "MS"}
-DEMO_SCALE = {"1d": 1.0, "1wk": 2.2, "1mo": 4.5}   # bigger moves on bigger bars
+DEMO_FREQ = {"1d": "B", "1wk": "W-FRI", "1mo": "MS", "1h": "h", "4h": "4h"}
+DEMO_SCALE = {"1d": 1.0, "1wk": 2.2, "1mo": 4.5, "1h": 0.3, "4h": 0.6}   # bigger moves on bigger bars
+DEMO_VOLUME_MULT = {"1d": 1, "1wk": 5, "1mo": 21, "1h": 0.15, "4h": 0.3}
 
 
 def demo_history(tickers: list[str], bars: int = 600, seed: int = 7,
                  timeframe: str = "1d") -> dict[str, pd.DataFrame]:
     rng = np.random.default_rng(seed)
+    if timeframe in INTRADAY_TIMEFRAMES:
+        bars = max(bars, 2400)   # enough hourly history for the long MAs to warm up
     end = pd.Timestamp.today().normalize()
     dates = pd.date_range(end=end, periods=bars, freq=DEMO_FREQ.get(timeframe, "B"))
     k = DEMO_SCALE.get(timeframe, 1.0)
@@ -145,7 +189,7 @@ def demo_history(tickers: list[str], bars: int = 600, seed: int = 7,
         opn = close * (1 + rng.normal(0, vol / 3, bars))
         high = np.maximum(opn, close) * (1 + np.abs(rng.normal(0, vol / 2, bars)))
         low = np.minimum(opn, close) * (1 - np.abs(rng.normal(0, vol / 2, bars)))
-        volume = rng.uniform(1e6, 3e7) * rng.lognormal(0, 0.3, bars) * {"1d": 1, "1wk": 5, "1mo": 21}.get(timeframe, 1)
+        volume = rng.uniform(1e6, 3e7) * rng.lognormal(0, 0.3, bars) * DEMO_VOLUME_MULT.get(timeframe, 1)
         out[t] = pd.DataFrame(
             {"Open": opn, "High": high, "Low": low, "Close": close, "Volume": volume},
             index=dates,

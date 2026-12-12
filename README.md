@@ -17,7 +17,7 @@ A Windows desktop app (also runs on macOS and Linux) that scans the major US sto
   - **TEMA**: triple exponential
 
   "Set all to" switches every MA type in one click.
-- **Timeframe: Daily, Weekly or Monthly bars.** The moving averages, look-back and chart all follow it. For example, Weekly + SMA 200 is the 200-week moving average, and a 3-bar look-back means the last 3 weeks.
+- **Timeframe: 1 hour, 4 hour, Daily, Weekly or Monthly bars.** The moving averages, look-back and chart all follow it. 4-hour bars are built from hourly bars, split as 9:30–13:30 and 13:30–16:00 each trading day. Yahoo keeps hourly data for about 730 days, so intraday scans use roughly the last two years. The 52-week high, relative strength and ADR use daily bars on intraday scans. For example, Weekly + SMA 200 is the 200-week moving average, and a 3-bar look-back means the last 3 weeks.
 - **Look-back of 1–10 bars** (days, weeks or months). 1 = the latest bar only (today, this week or this month).
 - **"Close within" tolerance.** A bar within X % of the MA counts as *near*. A bar whose high–low range crosses the MA counts as *touched*.
 - **Compare using** intraday highs/lows (wicks) or closing prices only. In close-only mode, a close that crosses the MA is shown as *Crossed*.
@@ -131,7 +131,7 @@ The **Minimum price**, **Min avg volume** and look-back settings under *Touch ru
 
 ## Data sources and limits
 
-- **Prices:** daily, weekly or monthly bars from Yahoo Finance via the [`yfinance`](https://github.com/ranaroussi/yfinance) library. The data is free and unofficial, usually delayed about 15 minutes during the session. The latest bar (today, this week or this month) is still forming until that period closes.
+- **Prices:** hourly, 4-hour, daily, weekly or monthly bars from Yahoo Finance via the [`yfinance`](https://github.com/ranaroussi/yfinance) library. The data is free and unofficial, usually delayed about 15 minutes during the session. The latest bar (today, this week or this month) is still forming until that period closes.
 - **History:** long MAs on big bars need a lot of history. A 200-week MA needs about 4 years and a 200-month MA about 17 years, so stocks that haven't traded that long are skipped for that MA. The app also downloads about a year of extra history so it can count touches since the last cross.
 - **Index members:** downloaded from Wikipedia, Nasdaq, iShares ETF holdings and a public S&P 500 dataset, then cached for 7 days. Use **Refresh index lists** to force an update. The Dow 30 also has a built-in list in case those sources are down.
 - **Scan time:** a large scan (for example the Russell 2000) downloads around 2,000 histories and can take a few minutes. Yahoo may throttle very frequent requests, so keep auto-scan at 15 minutes or longer.

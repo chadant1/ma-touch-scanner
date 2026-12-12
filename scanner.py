@@ -12,6 +12,8 @@ from typing import Callable, Iterable
 import numpy as np
 import pandas as pd
 
+from market_data import INTRADAY_TIMEFRAMES
+
 # ---------------------------------------------------------------------------
 # Moving averages
 # ---------------------------------------------------------------------------
@@ -128,19 +130,35 @@ PRICE_BASIS = {
 }
 
 TIMEFRAMES = {
+    "1h": "1 hour",
+    "4h": "4 hour",
     "1d": "Daily",
     "1wk": "Weekly",
     "1mo": "Monthly",
 }
+INTRADAY = frozenset(INTRADAY_TIMEFRAMES)
 # Trading days per bar, used to show average volume per day on any timeframe.
-DAYS_PER_BAR = {"1d": 1, "1wk": 5, "1mo": 21}
-BAR_UNITS = {"1d": ("day", "days", "d"), "1wk": ("week", "weeks", "w"), "1mo": ("month", "months", "mo")}
+# A US session is 7 hourly bars, or about 2 four-hour bars (9:30-13:30, 13:30-16:00).
+DAYS_PER_BAR = {"1d": 1, "1wk": 5, "1mo": 21, "1h": 1 / 7, "4h": 1 / 2}
+BAR_UNITS = {
+    "1d": ("day", "days", "d"), "1wk": ("week", "weeks", "w"), "1mo": ("month", "months", "mo"),
+    "1h": ("hour", "hours", "h"), "4h": ("4-hour bar", "4-hour bars", "4h"),
+}
+# Bars in a year, for the 52-week high and relative strength (daily bars for intraday scans).
+PER_YEAR = {"1d": 252, "1wk": 52, "1mo": 12}
 
 
 def bars_ago_text(n: int, timeframe: str) -> str:
+    if timeframe in INTRADAY:
+        return "Latest bar" if n == 0 else f"{n} bars ago"
     if n == 0:
         return {"1d": "Today", "1wk": "This week", "1mo": "This month"}.get(timeframe, "Latest")
     return f"{n}{BAR_UNITS.get(timeframe, BAR_UNITS['1d'])[2]} ago"
+
+
+def bar_label(ts: pd.Timestamp, timeframe: str) -> str:
+    """Bar date for alerts and exports; intraday bars also show the time."""
+    return ts.strftime("%Y-%m-%d %H:%M" if timeframe in INTRADAY else "%Y-%m-%d")
 
 
 SIDES = {
@@ -421,7 +439,7 @@ def daily_metrics(daily: pd.DataFrame | None) -> dict:
 def rs_score(df: pd.DataFrame, timeframe: str) -> float:
     """IBD-style weighted return: 40% last 3 months + 20% each for 6, 9 and 12 months."""
     d = clean_frame(df)
-    per_year = {"1d": 252, "1wk": 52, "1mo": 12}.get(timeframe, 252)
+    per_year = PER_YEAR.get(timeframe, 252)
     closes = d["Close"].to_numpy(dtype=float) if len(d) else np.array([])
     q = per_year // 4
     if len(closes) <= q:
@@ -485,12 +503,22 @@ def scan_symbol(ticker: str, df: pd.DataFrame, cfg: ScanConfig,
     lows = df["Low"].to_numpy(dtype=float)
     dates = df.index
 
-    # Stock-level metrics (shared by every MA row of this stock).
-    metrics = daily_metrics(df if cfg.timeframe == "1d" else daily)
-    per_year = {"1d": 252, "1wk": 52, "1mo": 12}.get(cfg.timeframe, 252)
-    high_52w = float(np.nanmax(highs[-per_year:]))
-    metrics["off_high_pct"] = (high_52w - last_close) / high_52w * 100.0 if high_52w > 0 else float("nan")
-    metrics["rs_score"] = rs_score(df, cfg.timeframe)
+    # Stock-level metrics (shared by every MA row of this stock). Intraday scans
+    # measure the 52-week high and relative strength on daily bars.
+    intraday = cfg.timeframe in INTRADAY
+    metrics = daily_metrics(daily if (intraday or cfg.timeframe != "1d") else df)
+    if intraday and daily is None:
+        ref, ref_tf = None, "1d"
+    else:
+        ref, ref_tf = (clean_frame(daily) if intraday else df), ("1d" if intraday else cfg.timeframe)
+    if ref is not None and len(ref):
+        ref_highs = ref["High"].to_numpy(dtype=float)
+        high_52w = float(np.nanmax(ref_highs[-PER_YEAR.get(ref_tf, 252):]))
+        metrics["off_high_pct"] = (high_52w - last_close) / high_52w * 100.0 if high_52w > 0 else float("nan")
+        metrics["rs_score"] = rs_score(ref, ref_tf)
+    else:
+        metrics["off_high_pct"] = float("nan")
+        metrics["rs_score"] = float("nan")
     above_trend = 0
     if len(df) >= TREND_MA:
         trend_ma = float(df["Close"].tail(TREND_MA).mean())
@@ -619,7 +647,10 @@ def scan_universe(
         if cancelled and cancelled():
             break
         try:
-            scores[ticker] = rs_score(df, cfg.timeframe)
+            if cfg.timeframe in INTRADAY:
+                scores[ticker] = rs_score((daily or {}).get(ticker), "1d")
+            else:
+                scores[ticker] = rs_score(df, cfg.timeframe)
             results.extend(scan_symbol(ticker, df, cfg, (daily or {}).get(ticker)))
         except Exception:  # one bad symbol should never stop the scan
             pass

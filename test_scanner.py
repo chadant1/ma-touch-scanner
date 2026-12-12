@@ -553,3 +553,70 @@ def test_first_touch_defaults_and_old_settings_load():
     # settings saved before this version keep their own values; missing keys get the new defaults
     old = StockFilters.from_dict({"min_adr": 3.0, "trend": "any"})
     assert old.trend == "any" and old.min_adr == 3.0 and old.max_touch_number == 1
+
+
+# --- 1-hour and 4-hour timeframes --------------------------------------------
+
+def hourly_index(days):
+    """Regular US session hourly bars (9:30 to 15:30) for `days` consecutive weekdays."""
+    stamps = []
+    for d in pd.bdate_range("2026-03-02", periods=days):
+        stamps += [d + pd.Timedelta(hours=9, minutes=30) + pd.Timedelta(hours=h) for h in range(7)]
+    return pd.DatetimeIndex(stamps)
+
+
+def test_resample_4h_splits_each_session_into_two_bars():
+    from market_data import resample_4h
+    idx = hourly_index(2)
+    closes = np.arange(1, len(idx) + 1, dtype=float)
+    df = pd.DataFrame({"Open": closes, "High": closes + 0.5, "Low": closes - 0.5,
+                       "Close": closes, "Volume": np.full(len(idx), 10.0)}, index=idx)
+    out = resample_4h(df)
+    assert len(out) == 4                                    # two bars per session
+    first = out.iloc[0]
+    assert out.index[0] == idx[0] and out.index[1] == idx[4]   # 9:30 and 13:30 starts
+    assert first["Open"] == 1 and first["Close"] == 4          # first four hourly bars
+    assert first["High"] == 4.5 and first["Low"] == 0.5 and first["Volume"] == 40
+    assert out.iloc[1]["Close"] == 7 and out.iloc[1]["Volume"] == 30   # 13:30-16:00 has 3 bars
+    assert out.iloc[2]["Open"] == 8                              # next session starts fresh
+
+
+def test_intraday_history_start_stays_inside_yahoo_limit():
+    from market_data import history_start
+    today = pd.Timestamp("2026-12-11")
+    for tf in ("1h", "4h"):
+        start = pd.Timestamp(history_start(200, tf, today=today))
+        assert (today - start).days <= 720
+    assert history_start(200, "1d", today=today) < history_start(200, "1h", today=today)
+
+
+def test_intraday_labels():
+    from scanner import bar_label, bars_ago_text, TIMEFRAMES
+    assert bars_ago_text(0, "1h") == "Latest bar" and bars_ago_text(3, "4h") == "3 bars ago"
+    assert bars_ago_text(0, "1d") == "Today"                  # daily labels unchanged
+    assert TIMEFRAMES["1h"] == "1 hour" and TIMEFRAMES["4h"] == "4 hour"
+    ts = pd.Timestamp("2026-12-11 13:30")
+    assert bar_label(ts, "4h") == "2026-12-11 13:30" and bar_label(ts, "1d") == "2026-12-11"
+
+
+def test_scan_runs_on_hourly_and_four_hour_bars():
+    from scanner import scan_universe
+    from filters import StockFilters, passes
+    for tf in ("1h", "4h"):
+        data = market_data.demo_history(["AAA", "BBB", "CCC"], timeframe=tf)
+        daily = market_data.demo_history(["AAA", "BBB", "CCC"], bars=130, timeframe="1d")
+        cfg = ScanConfig(timeframe=tf, lookback_days=10, tolerance_pct=2, min_price=0, min_avg_volume=0)
+        hits = scan_universe(data, cfg, daily=daily)
+        assert all(h.timeframe == tf for h in hits)
+        assert all(np.isfinite(h.adr_pct) for h in hits)      # ADR comes from the daily bars
+        assert all(np.isfinite(h.rs_score) for h in hits)     # RS uses daily history
+        assert all(h.avg_volume > 0 for h in hits)
+        assert isinstance(passes(hits[0], StockFilters()), bool) if hits else True
+
+
+def test_intraday_scan_without_daily_bars_does_not_crash():
+    from scanner import scan_universe
+    data = market_data.demo_history(["AAA"], timeframe="1h")
+    hits = scan_universe(data, ScanConfig(timeframe="1h", lookback_days=10, tolerance_pct=2,
+                                          min_price=0, min_avg_volume=0))
+    assert all(np.isnan(h.adr_pct) for h in hits)

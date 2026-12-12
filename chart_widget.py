@@ -8,7 +8,7 @@ from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtGui import QColor, QPainter, QPicture
 from PySide6.QtWidgets import QLabel, QVBoxLayout, QWidget
 
-from scanner import TIMEFRAMES, ScanConfig, clamp_lookback, compute_ma, ordinal, touch_history
+from scanner import TIMEFRAMES, ScanConfig, bar_label, clamp_lookback, compute_ma, ordinal, touch_history
 from themes import Theme
 
 BARS_SHOWN = 160
@@ -100,7 +100,8 @@ class ChartWidget(QWidget):
         view = df.tail(BARS_SHOWN)
         offset = len(df) - len(view)
         self.axis.dates = list(view.index)
-        self.axis.fmt = {"1d": "%b %d", "1wk": "%b %Y", "1mo": "%b %Y"}.get(cfg.timeframe, "%b %d")
+        self.axis.fmt = {"1d": "%b %d", "1wk": "%b %Y", "1mo": "%b %Y", "1h": "%b %d %H:%M",
+                         "4h": "%b %d %H:%M"}.get(cfg.timeframe, "%b %d")
         x = np.arange(len(view))
         o, h, l, c = (view[k].to_numpy(float) for k in ("Open", "High", "Low", "Close"))
         o = np.where(np.isfinite(o), o, c)

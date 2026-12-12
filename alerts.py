@@ -14,7 +14,7 @@ from dataclasses import asdict, dataclass
 from datetime import datetime
 from pathlib import Path
 
-from scanner import TIMEFRAMES, Hit
+from scanner import TIMEFRAMES, Hit, bar_label
 
 MAX_LOG = 1000
 MAX_SEEN = 20000
@@ -106,7 +106,7 @@ class AlertLog:
                 time=now.isoformat(timespec="seconds"), kind=kind, ticker=h.ticker, name=h.name,
                 ma_label=h.ma_label, approach=h.approach, price=h.last_close, ma_value=h.ma_value,
                 distance_pct=h.distance_pct, closest_pct=h.closest_pct,
-                bar_date=h.bar_date.strftime("%Y-%m-%d"), timeframe=h.timeframe, key=key,
+                bar_date=bar_label(h.bar_date, h.timeframe), timeframe=h.timeframe, key=key,
             ))
         # First touches before approaches, then by ticker.
         new.sort(key=lambda a: (a.kind != "first_touch", a.ticker))
