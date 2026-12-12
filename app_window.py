@@ -10,8 +10,9 @@ import webbrowser
 from datetime import datetime
 from pathlib import Path
 
+from PySide6.QtWebEngineWidgets import QWebEngineView
 from PySide6.QtCore import (QAbstractTableModel, QByteArray, QModelIndex, QObject, QPointF,
-                            QSortFilterProxyModel, QStandardPaths, Qt, QThread, QTimer, Signal)
+                            QSortFilterProxyModel, QStandardPaths, Qt, QThread, QTimer, QUrl, Signal)
 from PySide6.QtGui import (QAction, QBrush, QColor, QFont, QGuiApplication, QIcon, QPainter,
                            QPainterPath, QPen, QPixmap)
 from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComboBox,
@@ -34,6 +35,11 @@ from themes import THEMES, Theme, build_palette, build_stylesheet, get_theme
 from version import __version__
 
 APP_NAME = "MA Touch Scanner"
+# Companion apps shown as extra tabs. Each is a GitHub Pages site that updates itself nightly.
+WEB_APPS = [
+    ("Cyclicals vs Defensives", "https://chadant1.github.io/cyclicals-vs-defensives/"),
+    ("Swing Screener", "https://chadant1.github.io/swing-screener/"),
+]
 
 
 def app_data_dir() -> Path:
@@ -780,7 +786,25 @@ class MainWindow(QMainWindow):
         self.main_split.addWidget(right)
         self.main_split.setStretchFactor(1, 1)
         self.main_split.setSizes([420, 1020])
-        self.setCentralWidget(self.main_split)
+
+        # The scanner is the first tab; each companion app loads the first time you open its tab.
+        self.app_tabs = QTabWidget()
+        self.app_tabs.addTab(self.main_split, "MA Scanner")
+        self._web_loaded: set[int] = set()
+        for title, url in WEB_APPS:
+            view = QWebEngineView()
+            view.setProperty("app_url", url)
+            self.app_tabs.addTab(view, title)
+        self.app_tabs.currentChanged.connect(self._load_web_tab)
+        self.setCentralWidget(self.app_tabs)
+
+    def _load_web_tab(self, index: int):
+        if index in self._web_loaded or index == 0:
+            return
+        view = self.app_tabs.widget(index)
+        if isinstance(view, QWebEngineView):
+            self._web_loaded.add(index)
+            view.setUrl(QUrl(view.property("app_url")))
 
     # -- stock filters -----------------------------------------------------
     def _build_stock_filters(self) -> QGroupBox:
